@@ -355,6 +355,10 @@ describe("scheduled backups", () => {
       message: 'Unknown agent id "nope-agent". Run openclaw agents list to see configured agents.',
     },
     {
+      options: { repository: "/tmp/openclaw-backups", agent: "客服" },
+      message: 'Unknown agent id "客服". Run openclaw agents list to see configured agents.',
+    },
+    {
       options: { repository: "/tmp/openclaw-backups", agent: "   " },
       message: "--agent must not be blank",
     },

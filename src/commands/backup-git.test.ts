@@ -272,10 +272,48 @@ describe("Git backup command agent selection", () => {
       'Unknown agent id "nope-agent". Run openclaw agents list to see configured agents.',
       "Error",
     ],
+    [
+      "unrepresentable",
+      "客服",
+      'Unknown agent id "客服". Run openclaw agents list to see configured agents.',
+      "ExpectedCliError",
+    ],
     ["whitespace-only", "   ", "--agent must not be blank", "ExpectedCliError"],
   ])("rejects an %s Git create agent", async (_label, agent, message, name) => {
     await expect(create({ agents: [agent] })).rejects.toMatchObject({ name, message });
     expect(mocks.createGitBackup).not.toHaveBeenCalled();
+  });
+
+  it("rejects an unrepresentable agent id before reading a Git backup", async () => {
+    const message = 'Unknown agent id "客服". Run openclaw agents list to see configured agents.';
+    await expect(verify({ agent: "客服" })).rejects.toMatchObject({
+      name: "ExpectedCliError",
+      message,
+    });
+    await expect(restore({ agent: "客服", target: "/tmp/restored.sqlite" })).rejects.toMatchObject({
+      name: "ExpectedCliError",
+      message,
+    });
+    expect(mocks.verifyGitBackupRef).not.toHaveBeenCalled();
+    expect(mocks.restoreGitBackupRef).not.toHaveBeenCalled();
+  });
+
+  it("backs up the configured support id without substituting main", async () => {
+    mocks.getRuntimeConfig.mockReturnValue({
+      agents: { entries: { main: {}, support: {} } },
+    });
+
+    await create({ agents: ["support"] });
+
+    expect(mocks.createGitBackup).toHaveBeenCalledWith(
+      expect.objectContaining({
+        databases: [
+          expect.objectContaining({
+            identity: { role: "agent", agentId: "support" },
+          }),
+        ],
+      }),
+    );
   });
 
   it("resolves every current agent and its configured root for an all-scope backup", async () => {

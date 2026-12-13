@@ -224,6 +224,11 @@ describe("SQLite backup commands", () => {
       "Error",
     ],
     [{ agent: "   " }, "--agent must not be blank", "ExpectedCliError"],
+    [
+      { agent: "客服" },
+      'Unknown agent id "客服". Run openclaw agents list to see configured agents.',
+      "ExpectedCliError",
+    ],
   ] as const)("rejects invalid SQLite snapshot source %j", async (source, message, name) => {
     await expect(
       backupSqliteCreateCommand(createRuntime(), { ...source, repository: "/tmp/snapshots" }),
