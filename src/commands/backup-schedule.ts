@@ -19,11 +19,10 @@ import {
   type BackupRetentionOptions,
 } from "../infra/backup-retention.js";
 import { executeGitCommand } from "../infra/git-exec.js";
-import { normalizeAgentId } from "../routing/session-key.js";
 import type { RuntimeEnv } from "../runtime.js";
 import { shortenHomePath } from "../utils.js";
 import { GIT_BACKUP_PUSH_CREDENTIAL_WARNING } from "./backup-git.js";
-import { resolveRequiredBackupPath } from "./backup-shared.js";
+import { requireBackupAgentId, resolveRequiredBackupPath } from "./backup-shared.js";
 
 const LOCAL_GATEWAY_REQUIRED_ERROR =
   "backup enable manages backups on the Gateway host and currently requires a local Gateway. Create the cron job manually with openclaw cron add for remote Gateways.";
@@ -114,10 +113,11 @@ async function resolveScheduleSpec(
   if (options.globalOnly && agent) {
     throw new Error("Use either --global-only or --agent <id>, not both.");
   }
-  const agentId = agent
+  const selectedAgentId = agent ? requireBackupAgentId(agent) : undefined;
+  const agentId = selectedAgentId
     ? resolveConfiguredAgentId(
         await captureRuntimeConfigAsyncReader({ skipPluginValidation: true })(),
-        normalizeAgentId(agent),
+        selectedAgentId,
       )
     : undefined;
   return {
