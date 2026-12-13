@@ -175,6 +175,71 @@ describe("cron view run history", () => {
     expect(copied?.querySelector(".cron-run-entry__delivery-error")).toBeNull();
   });
 
+  it("shows one copy of a failed run sentence when the summary repeats the error", async () => {
+    const sentence = "The report source is unavailable.";
+    const diagnostic = "The archive timed out while reading the source.";
+    const container = await renderView(
+      {
+        runs: [
+          createRun({
+            ts: 4,
+            status: "error",
+            summary: `  ${sentence}  `,
+            error: sentence,
+            deliveryStatus: "unknown",
+            deliveryError: sentence,
+          }),
+          createRun({
+            ts: 3,
+            status: "error",
+            summary: `**${sentence}**`,
+            error: sentence,
+          }),
+          createRun({
+            ts: 2,
+            status: "error",
+            summary: "The report finished with a partial export.",
+            error: diagnostic,
+          }),
+          createRun({
+            ts: 1,
+            status: "error",
+            error: sentence,
+          }),
+        ],
+      },
+      "job",
+    );
+    const [repeated, emphasized, distinct, errorOnly] = [
+      ...container.querySelectorAll(".cron-run-entry"),
+    ];
+
+    expect(repeated?.textContent?.split(sentence)).toHaveLength(2);
+    expect(entryText(repeated, "summary")).toContain(sentence);
+    expect(repeated?.querySelector(".cron-run-entry__error")).toBeNull();
+    expect(repeated?.querySelector(".cron-run-entry__delivery-error")).toBeNull();
+
+    expect(emphasized?.textContent?.split(sentence)).toHaveLength(2);
+    expect(entryText(emphasized, "summary")).toContain(sentence);
+    expect(emphasized?.querySelector(".cron-run-entry__error")).toBeNull();
+    getElement(emphasized!, ".cron-run-entry__header", HTMLButtonElement).click();
+    await vi.waitFor(() =>
+      expect(emphasized?.querySelector(".cron-run-entry__summary strong")?.textContent).toBe(
+        sentence,
+      ),
+    );
+    expect(emphasized?.textContent?.split(sentence)).toHaveLength(2);
+    expect(emphasized?.querySelector(".cron-run-entry__error")).toBeNull();
+
+    expect(entryText(distinct, "summary")).toContain("The report finished with a partial export.");
+    expect(entryText(distinct, "error")).toContain(diagnostic);
+    expect(distinct?.textContent).not.toContain(sentence);
+
+    expect(errorOnly?.querySelector(".cron-run-entry__summary")).toBeNull();
+    expect(entryText(errorOnly, "error")).toContain(sentence);
+    expect(errorOnly?.textContent?.split(sentence)).toHaveLength(2);
+  });
+
   it("formats run token counts and durations in the rendered entry", async () => {
     const container = await renderView({
       runs: [
