@@ -80,6 +80,93 @@ describe("configured model proxy routing", () => {
   });
 });
 
+const chatgptCatalogCompat = {
+  cachesInstructions: false,
+  codeMode: "preferred" as const,
+  supportsTemperature: false,
+};
+const publicOpenAIRoute = {
+  api: "openai-responses" as const,
+  baseUrl: "https://api.openai.com/v1",
+};
+const chatgptRoute = {
+  api: "openai-chatgpt-responses" as const,
+  baseUrl: "https://chatgpt.com/backend-api/codex",
+};
+
+function resolveChatGPTRow(options: { configured: boolean }) {
+  const staticCatalogModel: ProviderRuntimeModel = {
+    ...catalogModel,
+    provider: "openai",
+    id: "gpt-6.2-astra",
+    name: "GPT-6.2 Astra",
+    ...publicOpenAIRoute,
+    contextWindow: 1_050_000,
+    maxTokens: 128_000,
+    compat: { ...chatgptCatalogCompat, supportsTools: true },
+  };
+  const discoveredModel: ProviderRuntimeModel = {
+    ...staticCatalogModel,
+    ...chatgptRoute,
+    maxTokensSource: options.configured ? "configured" : "discovered",
+    compat: chatgptCatalogCompat,
+  };
+  return applyConfiguredProviderOverrides({
+    provider: "openai",
+    modelId: discoveredModel.id,
+    discoveredModel,
+    providerConfig: {
+      ...chatgptRoute,
+      models: options.configured
+        ? [
+            {
+              id: discoveredModel.id,
+              name: discoveredModel.name,
+              reasoning: true,
+              input: ["text", "image"],
+              cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+              contextWindow: 1_050_000,
+              contextTokens: 272_000,
+              maxTokens: 128_000,
+            },
+          ]
+        : [],
+    },
+    manifestAlias: { provider: "openai" },
+    providerMetadataOwners: {
+      ...providerMetadataOwners,
+      providerEndpoints: [
+        ...(providerMetadataOwners.providerEndpoints ?? []),
+        {
+          endpointClass: "openai-public",
+          hosts: ["api.openai.com"],
+          hostSuffixes: [".api.openai.com"],
+        },
+        { endpointClass: "openai", hosts: ["chatgpt.com"] },
+      ],
+    },
+    preferDiscoveredModelMetadata: true,
+    getStaticCatalogModel: () => staticCatalogModel,
+    runtimeHooks: createProviderRuntimeTestMock({ handledDynamicProviders: [] }),
+  });
+}
+
+describe("ChatGPT catalog compat on a configured row", () => {
+  it("keeps catalog compat for a minimal gpt-6.2-astra row on the ChatGPT route", () => {
+    const catalogOnly = resolveChatGPTRow({ configured: false });
+    const configured = resolveChatGPTRow({ configured: true });
+
+    expect(catalogOnly?.compat).toEqual(chatgptCatalogCompat);
+    expect(configured).toMatchObject({
+      api: chatgptRoute.api,
+      baseUrl: chatgptRoute.baseUrl,
+      maxTokens: 128_000,
+      maxTokensSource: "configured",
+    });
+    expect(configured?.compat).toEqual(chatgptCatalogCompat);
+  });
+});
+
 it.each(["provider", "model"] as const)(
   "honors an explicit %s GenerateContent override over Flash's catalog route",
   (scope) => {
