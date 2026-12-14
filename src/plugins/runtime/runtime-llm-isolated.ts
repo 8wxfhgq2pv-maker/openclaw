@@ -1,6 +1,7 @@
 import { asFiniteNumber } from "@openclaw/normalization-core/number-coercion";
 import { asOptionalObjectRecord } from "@openclaw/normalization-core/record-coerce";
 import type { AdmittedRunOperatorAuthority } from "../../agents/admitted-run-context.js";
+import { isFailoverError } from "../../agents/failover-error.js";
 import type { IsolatedCompletionResult } from "../../agents/isolated-completion.js";
 import { buildThinkingCatalog } from "../../agents/model-thinking-default-core.js";
 import { resolveEffectiveAgentRuntime } from "../../agents/thinking-runtime.js";
@@ -77,7 +78,7 @@ export function assertSupportedExecutionMode(params: LlmCompleteParams): void {
   }
 }
 
-function resolveIsolatedTimeoutMs(value: number | undefined): number {
+export function resolveIsolatedCompletionTimeoutMs(value: number | undefined): number {
   if (value === undefined) {
     return 30_000;
   }
@@ -122,7 +123,7 @@ export async function runIsolatedAgentRuntimeCompletion(params: {
   }
   const prompt = request.messages[0].content;
   const outputSchema = selectOutputSchema(params.request.outputSchema);
-  const timeoutMs = resolveIsolatedTimeoutMs(params.request.execution.timeoutMs);
+  const timeoutMs = resolveIsolatedCompletionTimeoutMs(params.request.execution.timeoutMs);
   const { cfg, agentId, provider, model } = params;
   const reasoning = params.request.reasoning;
   if (reasoning !== undefined) {
@@ -189,6 +190,9 @@ export async function runIsolatedAgentRuntimeCompletion(params: {
     }
     if (params.request.signal?.aborted) {
       throw completionError("LLM_COMPLETION_ABORTED", "Plugin LLM completion was aborted.", error);
+    }
+    if (isFailoverError(error)) {
+      throw error;
     }
     const isolatedError = asOptionalObjectRecord(error);
     const mappedError = ISOLATED_COMPLETION_ERRORS.get(isolatedError?.code);

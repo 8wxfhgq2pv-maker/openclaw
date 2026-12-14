@@ -13,11 +13,13 @@ import { modelKey } from "../../shared/model-key.js";
 import {
   createLlmCompleteError as completionError,
   isLlmOperatorAuthorizationError,
+  isLlmRuntimeLifecycleFailure,
   withLlmRuntimeLifecycleErrors,
 } from "./runtime-llm-error.js";
 import {
   assertSupportedExecutionMode,
   isIsolatedAgentRuntimeRequest,
+  resolveIsolatedCompletionTimeoutMs,
   runIsolatedAgentRuntimeCompletion,
 } from "./runtime-llm-isolated.js";
 import { bindLlmOperatorAuthority } from "./runtime-llm-operator-authority.js";
@@ -275,20 +277,65 @@ export function createRuntimeLlm(
           authorityPolicy,
           pluginPolicy,
         });
-        const result = await runIsolatedAgentRuntimeCompletion({
-          request: requestSignal === params.signal ? params : { ...params, signal: requestSignal },
-          cfg,
-          agentId,
-          provider: selection.provider,
-          model: selection.modelId,
-          authProfileId:
-            executionProfile ??
-            requestedModelProfile ??
-            preferredProfile ??
-            normalizeOptionalString(selection.profileId),
-          operatorAuthority,
-          assertCurrent,
-        });
+        const explicitPin = Boolean(
+          requestedModel || useUtilityModel || executionProfile || requestedModelProfile,
+        );
+        const timeoutMs = resolveIsolatedCompletionTimeoutMs(params.execution.timeoutMs);
+        const deadlineSignal = AbortSignal.timeout(timeoutMs);
+        const runSignal = requestSignal
+          ? AbortSignal.any([requestSignal, deadlineSignal])
+          : deadlineSignal;
+        const primaryAuthProfileId =
+          executionProfile ??
+          requestedModelProfile ??
+          preferredProfile ??
+          normalizeOptionalString(selection.profileId);
+        const { runWithModelFallback } = await import("../../agents/model-fallback-runner.js");
+        let result;
+        try {
+          const fallbackResult = await runWithModelFallback({
+            cfg,
+            agentId,
+            provider: selection.provider,
+            model: selection.modelId,
+            operatorAuthority,
+            abortSignal: runSignal,
+            skipAuthProfileRuntime: true,
+            requestedRouteResolution: "resolved",
+            ...(explicitPin ? { fallbacksOverride: [] } : {}),
+            run: async (provider, model) => {
+              assertCurrent();
+              runSignal.throwIfAborted();
+              assertCompletionModelAllowed({ provider, modelId: model });
+              const isSelectedPrimary =
+                provider === selection.provider && model === selection.modelId;
+              return await runIsolatedAgentRuntimeCompletion({
+                request: {
+                  ...params,
+                  signal: runSignal,
+                  execution: { ...params.execution, timeoutMs },
+                },
+                cfg,
+                agentId,
+                provider,
+                model,
+                authProfileId: isSelectedPrimary ? primaryAuthProfileId : undefined,
+                operatorAuthority,
+                assertCurrent,
+              });
+            },
+          });
+          result = fallbackResult.result;
+        } catch (error) {
+          if (
+            isLlmOperatorAuthorizationError(error) ||
+            isLlmRuntimeLifecycleFailure(error) ||
+            (error instanceof Error && error.name === "LlmCompleteError")
+          ) {
+            throw error;
+          }
+          throw completionError("LLM_COMPLETION_FAILED", "Plugin LLM completion failed.", error);
+        }
         return finalizePluginLlmCompletion({
           cfg,
           assertCurrent,
