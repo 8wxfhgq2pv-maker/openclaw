@@ -5,7 +5,9 @@ import { promisify } from "node:util";
 import { expect, it, vi } from "vitest";
 import { requireNodeTool } from "../../test/helpers/node-toolchain.js";
 import { withinTest } from "../../test/helpers/promise.js";
+import * as gatewayBindings from "../daemon/managed-gateway-bindings.js";
 import { resolveServiceManagerEnv } from "../daemon/service-process-env.js";
+import type { GatewayServiceState } from "../daemon/service-types.js";
 import * as gatewayService from "../daemon/service.js";
 import { createMockGatewayService } from "../daemon/service.test-helpers.js";
 import * as gatewayLockPayload from "../infra/gateway-lock-payload.js";
@@ -43,6 +45,114 @@ import * as updateStore from "./store.js";
 import * as targets from "./target.js";
 
 const exec = promisify(execFile);
+
+it.each(["before-publish", "before-trial"] as const)(
+  "refuses prepared activation when a live sibling still uses the shared release slot (%s)",
+  async (phase) => {
+    vi.stubEnv("OPENCLAW_STATE_DIR", path.join(root, "state"));
+    vi.stubEnv("OPENCLAW_PROFILE", "selected");
+    const { source } = await repository(false, ">=1", true);
+    const prefix = resolvePrefix();
+    const serving = path.join(prefix, "releases", "serving", "openclaw");
+    await fs.mkdir(path.join(serving, "dist"), { recursive: true });
+    await fs.writeFile(
+      path.join(serving, "package.json"),
+      JSON.stringify({ name: "openclaw", version: "2026.11.20" }),
+    );
+    await fs.writeFile(path.join(serving, "dist", "index.js"), "export {};\n");
+    await switchLink(path.relative(prefix, serving), prefix);
+    const slot = path.join(prefix, "openclaw");
+    const beforeLink = await fs.readlink(slot);
+    await fs.mkdir(path.join(source, "dist"));
+    for (const name of ["check-release", "gateway-trial"]) {
+      await fs.writeFile(path.join(source, "dist", `${name}-fixture.mjs`), "");
+    }
+    await fs.symlink(requireNodeTool("npm"), path.join(bin, "npm"));
+    vi.spyOn(targets, "resolveTarget").mockResolvedValue({
+      kind: "package",
+      version: "2026.11.21",
+      spec: source,
+      engines: {},
+    });
+    vi.spyOn(gatewayService, "resolveGatewayService").mockReturnValue(
+      createMockGatewayService({ hasInstalledDefinition: async () => false }),
+    );
+    const selectedEnv = {
+      OPENCLAW_PROFILE: "selected",
+      OPENCLAW_STATE_DIR: process.env.OPENCLAW_STATE_DIR!,
+    };
+    const siblingEnv = {
+      OPENCLAW_PROFILE: "sibling",
+      OPENCLAW_STATE_DIR: path.join(root, "sibling-state"),
+      OPENCLAW_WINDOWS_TASK_NAME: "OpenClaw Gateway (sibling)",
+      OPENCLAW_SYSTEMD_UNIT: "openclaw-gateway-sibling",
+      OPENCLAW_LAUNCHD_LABEL: "ai.openclaw.sibling",
+    };
+    const liveState = (env: Record<string, string>, location: string): GatewayServiceState => ({
+      installed: true,
+      loadState: { status: "loaded" },
+      running: true,
+      env,
+      command: {
+        programArguments: [node, path.join(location, "dist", "index.js"), "gateway"],
+        environment: env,
+        sourcePath: path.join(root, `${env.OPENCLAW_PROFILE}.service`),
+      },
+      runtime: { status: "running", pid: process.pid, systemd: { managerUid: 501 } },
+    });
+    const discover = vi.spyOn(gatewayBindings, "discoverManagedGatewayBindings");
+    if (phase === "before-trial") {
+      discover.mockResolvedValueOnce([]).mockResolvedValue([{ env: siblingEnv, scope: "user" }]);
+    } else {
+      discover.mockResolvedValue([
+        { env: selectedEnv, scope: "user" },
+        { env: siblingEnv, scope: "user" },
+      ]);
+    }
+    vi.spyOn(gatewayService, "readGatewayServiceState").mockImplementation(
+      async (_service, args) => {
+        const profile = args?.env?.OPENCLAW_PROFILE;
+        if (profile === "sibling") {
+          return liveState(siblingEnv, serving);
+        }
+        return {
+          installed: false,
+          loadState: { status: "not-loaded" },
+          running: false,
+          env: selectedEnv,
+          command: null,
+          runtime: { status: "stopped" },
+        };
+      },
+    );
+    try {
+      openOpenClawStateDatabase({ env: process.env });
+      const run = await createUpdateRunAsync({ trigger: "cli" });
+      const outcome = await prepareUpdate({
+        runId: run.runId,
+        runningRoot: serving,
+        runningVersion: "2026.11.20",
+        channel: "stable",
+        node,
+      });
+      expect(outcome).toMatchObject({
+        status: "failed",
+        reason: "runtime-artifact-publication",
+        message: expect.stringContaining("sibling"),
+      });
+      expect(outcome.message).toContain("still uses this installation");
+      expect(await readTrial()).toBeNull();
+      expect(await fs.readlink(slot)).toBe(beforeLink);
+      expect(await getUpdateRunAsync(run.runId)).toMatchObject({
+        status: "failed",
+        reason: "runtime-artifact-publication",
+      });
+    } finally {
+      await closeOpenClawStateDatabaseAsync();
+      closeOpenClawStateDatabaseForTest();
+    }
+  },
+);
 
 it("refuses before staging when npm is on PATH but not beside the selected Node", async () => {
   vi.stubEnv("OPENCLAW_STATE_DIR", path.join(root, "state"));

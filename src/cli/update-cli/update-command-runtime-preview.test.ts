@@ -2,7 +2,9 @@ import fs from "node:fs";
 import path from "node:path";
 import { beforeEach, expect, it, vi } from "vitest";
 import { emitNodeSecurityWarning } from "../../../node-version.mjs";
+import * as gatewayBindings from "../../daemon/managed-gateway-bindings.js";
 import * as runtimePaths from "../../daemon/runtime-paths.js";
+import type { GatewayServiceState } from "../../daemon/service-types.js";
 import * as daemonService from "../../daemon/service.js";
 import { createMockGatewayService } from "../../daemon/service.test-helpers.js";
 import * as gatewaySupervision from "../../infra/gateway-supervision.js";
@@ -10,6 +12,7 @@ import * as activationPaths from "../../infra/package-update-activation-paths.js
 import * as packageMetadata from "../../infra/update-check-package-target.js";
 import * as updateGlobal from "../../infra/update-global.js";
 import { defaultRuntime } from "../../runtime.js";
+import * as updateStore from "../../update/store.js";
 import * as shared from "./shared.js";
 import * as databaseContext from "./update-command-database-context.js";
 import { runtimeFixture } from "./update-command-fixtures.test-support.js";
@@ -283,6 +286,53 @@ it.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
     }
   },
 );
+
+it("names a live prepared-release sibling in dry-run without mutating the install", async () => {
+  stubNodeRuntime();
+  vi.spyOn(updateStore, "hasReleaseUpdateOwner").mockResolvedValue(true);
+  const siblingEnv = {
+    OPENCLAW_PROFILE: "sibling",
+    OPENCLAW_STATE_DIR: path.join(path.dirname(fixture.root), "sibling-state"),
+    OPENCLAW_WINDOWS_TASK_NAME: "OpenClaw Gateway (sibling)",
+    OPENCLAW_SYSTEMD_UNIT: "openclaw-gateway-sibling",
+    OPENCLAW_LAUNCHD_LABEL: "ai.openclaw.sibling",
+  };
+  const siblingState: GatewayServiceState = {
+    installed: true,
+    loadState: { status: "loaded" },
+    running: true,
+    env: siblingEnv,
+    command: {
+      programArguments: [process.execPath, path.join(fixture.root, "dist", "index.js"), "gateway"],
+      environment: siblingEnv,
+      sourcePath: path.join(path.dirname(fixture.root), "sibling.service"),
+    },
+    runtime: { status: "running", pid: process.pid, systemd: { managerUid: 501 } },
+  };
+  fs.mkdirSync(path.join(fixture.root, "dist"), { recursive: true });
+  fs.writeFileSync(path.join(fixture.root, "dist", "index.js"), "export {};\n");
+  vi.spyOn(gatewayBindings, "discoverManagedGatewayBindings").mockResolvedValue([
+    { env: siblingEnv, scope: "user" },
+  ]);
+  vi.spyOn(daemonService, "readGatewayServiceState").mockResolvedValue(siblingState);
+  const log = vi.spyOn(defaultRuntime, "log").mockImplementation(() => undefined);
+
+  await updateCommand({ tag: targetMetadata.version, yes: true, dryRun: true, json: true });
+
+  expect(lastJson()).toMatchObject({
+    dryRun: true,
+    notes: [expect.stringContaining("Would refuse update")],
+    failures: [
+      expect.objectContaining({
+        reason: "runtime-artifact-publication",
+        message: expect.stringContaining("sibling"),
+      }),
+    ],
+  });
+  expect(JSON.stringify(lastJson())).toContain("still uses this installation");
+  expect(log).not.toHaveBeenCalledWith(expect.stringContaining("Would replace"));
+  expectUnstaged();
+});
 
 it.each([false, true])(
   "warns about the unchanged invoking CLI before a redirected update (json=%s)",

@@ -9,7 +9,9 @@ import * as shared from "../cli/update-cli/shared.js";
 import { tryRunReleaseUpdateCommand } from "../cli/update-cli/update-command-admission-report.js";
 import { prepareUpdateCommand } from "../cli/update-cli/update-command-run.js";
 import * as configMutation from "../config/mutate.js";
+import * as gatewayBindings from "../daemon/managed-gateway-bindings.js";
 import * as nodeService from "../daemon/node-service.js";
+import type { GatewayServiceState } from "../daemon/service-types.js";
 import * as gatewayService from "../daemon/service.js";
 import { createMockGatewayService } from "../daemon/service.test-helpers.js";
 import * as serviceFiles from "../daemon/systemd-service-files.js";
@@ -911,6 +913,53 @@ describe("preparing the selected Git release", () => {
         node,
       }),
     ).toMatchObject({ status: "failed", reason: "dirty" });
+    expect(await readTrial()).toBeNull();
+    expect(await fs.realpath(path.join(fixture.prefix, "openclaw"))).toBe(fixture.serving);
+  });
+
+  it("refuses activation when a live sibling Scheduled Task shares the release slot", async () => {
+    const fixture = await selectedRelease();
+    vi.stubEnv("GIT_COMMIT", fixture.targetSha);
+    vi.stubEnv("OPENCLAW_PROFILE", "selected");
+    const siblingEnv = {
+      OPENCLAW_PROFILE: "sibling",
+      OPENCLAW_STATE_DIR: path.join(root, "sibling-state"),
+      OPENCLAW_WINDOWS_TASK_NAME: "OpenClaw Gateway (sibling)",
+      OPENCLAW_SYSTEMD_UNIT: "openclaw-gateway-sibling",
+      OPENCLAW_LAUNCHD_LABEL: "ai.openclaw.sibling",
+    };
+    const siblingState = (location: string): GatewayServiceState => ({
+      installed: true,
+      loadState: { status: "loaded" },
+      running: true,
+      env: siblingEnv,
+      command: {
+        programArguments: [node, path.join(location, "dist", "index.js"), "gateway"],
+        environment: siblingEnv,
+        sourcePath: path.join(root, "sibling.service"),
+      },
+      runtime: { status: "running", pid: process.pid, systemd: { managerUid: 501 } },
+    });
+    vi.spyOn(gatewayBindings, "discoverManagedGatewayBindings").mockResolvedValue([
+      { env: siblingEnv, scope: "user" },
+    ]);
+    vi.spyOn(gatewayService, "readGatewayServiceState").mockResolvedValue(
+      siblingState(fixture.serving),
+    );
+    const run = await createUpdateRunAsync({ trigger: "cli", before: { version: servingVersion } });
+    const outcome = await prepareUpdate({
+      runId: run.runId,
+      runningRoot: fixture.updater,
+      runningVersion: servingVersion,
+      channel: "dev",
+      sha: fixture.targetSha,
+      node,
+    });
+    expect(outcome).toMatchObject({
+      status: "failed",
+      reason: "runtime-artifact-publication",
+      message: expect.stringContaining("sibling"),
+    });
     expect(await readTrial()).toBeNull();
     expect(await fs.realpath(path.join(fixture.prefix, "openclaw"))).toBe(fixture.serving);
   });
