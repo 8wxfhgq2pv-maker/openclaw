@@ -705,12 +705,28 @@ describe("checkpoint compaction", () => {
         parentId: "e0",
         timestamp: "2026-01-01T00:00:00.000Z",
         message: {
+          role: "assistant",
+          content: [{ type: "toolCall", id: "call-1", name: "browser", arguments: {} }],
+          api: "anthropic-messages",
+          provider: "fixture",
+          model: "fixture",
+          usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0 },
+          stopReason: "toolUse",
+          timestamp: 2,
+        },
+      },
+      {
+        type: "message",
+        id: "e2",
+        parentId: "e1",
+        timestamp: "2026-01-01T00:00:00.000Z",
+        message: {
           role: "toolResult",
           toolCallId: "call-1",
           toolName: "browser",
           content: [image],
           isError: false,
-          timestamp: 2,
+          timestamp: 3,
         },
       },
     ] as SessionEntry[];
@@ -752,7 +768,11 @@ describe("checkpoint compaction", () => {
       ],
     });
     expect(sent[1]).toMatchObject({
-      content: [{ type: "text", text: "[image omitted, message e1]" }],
+      role: "assistant",
+      content: [{ type: "toolCall", id: "call-1", name: "browser" }],
+    });
+    expect(sent[2]).toMatchObject({
+      content: [{ type: "text", text: "[image omitted, message e2]" }],
     });
   });
 

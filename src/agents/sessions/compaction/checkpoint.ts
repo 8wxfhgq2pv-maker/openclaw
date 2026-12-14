@@ -1,3 +1,4 @@
+import { isOpenAIResponsesApi } from "@openclaw/ai/transports";
 import type {
   AssistantMessage,
   Message,
@@ -25,6 +26,7 @@ import {
 import { consumeAgentCoreStream } from "../../../../packages/agent-core/src/runtime-deps.js";
 import type { AgentMessage } from "../../../../packages/agent-core/src/types.js";
 import { formatErrorMessage } from "../../../infra/errors.js";
+import { sanitizeToolUseResultPairingForModel } from "../../session-transcript-repair.js";
 import { estimateMessageTokenPressure } from "../context-token-pressure.js";
 import type { SessionEntry } from "../session-manager-types.js";
 
@@ -477,13 +479,18 @@ export function createColdCheckpointRequest(params: {
         "the system prompt, tools and checkpoint instruction leave no room for history in the context window",
       );
     }
+    // Request-only: do not rewrite the stored transcript.
+    const paired = sanitizeToolUseResultPairingForModel(
+      messages,
+      isOpenAIResponsesApi(params.model.api),
+    );
     const options = { ...params.options, signal, toolChoice: "none" as const };
     const response = await consumeAgentCoreStream(
       params.streamFn(
         params.model,
         {
           systemPrompt: params.systemPrompt,
-          messages: await params.convertToLlm([...messages, request]),
+          messages: await params.convertToLlm([...paired, request]),
           ...(params.tools ? { tools: params.tools } : {}),
         },
         options,
