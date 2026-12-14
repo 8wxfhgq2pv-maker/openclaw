@@ -804,29 +804,35 @@ it("backs off one deferred occurrence through restart and runs it once when admi
     executionStarted: false,
     summary: "Agent is busy",
   } as const;
-  for (const [index, delay] of [30_000, 60_000, 120_000, 240_000, 300_000, 300_000].entries()) {
-    finishRun(scheduler.storeKey, launch, atMs, busy);
-    expect(scheduler.tick(atMs + 2_000, atMs + 2_000 - now).launches).toEqual([]);
-    expect(scheduler.job("waiting").state).toMatchObject({
-      nextRunAtMs: dueAt,
-      lastRunStatus: "ok",
-      consecutiveErrors: 0,
-      admissionDeferred: {
-        reason: "Agent is busy",
-        sinceMs: dueAt,
-        attempts: index + 1,
-        retryAtMs: atMs + delay,
-      },
-    });
-    expect(scheduler.receipts()).toHaveLength(1);
-    atMs += delay;
-    if (index === 5) {
-      await scheduler.restart(atMs + 1, { deferAgentWork: true });
-      expect(scheduler.job("waiting").state.nextRunAtMs).toBe(dueAt);
-      atMs += 2;
+  // Cap jitter is downward-only; random=0 keeps the historical five-minute ceiling.
+  const random = vi.spyOn(Math, "random").mockReturnValue(0);
+  try {
+    for (const [index, delay] of [30_000, 60_000, 120_000, 240_000, 300_000, 300_000].entries()) {
+      finishRun(scheduler.storeKey, launch, atMs, busy);
+      expect(scheduler.tick(atMs + 2_000, atMs + 2_000 - now).launches).toEqual([]);
+      expect(scheduler.job("waiting").state).toMatchObject({
+        nextRunAtMs: dueAt,
+        lastRunStatus: "ok",
+        consecutiveErrors: 0,
+        admissionDeferred: {
+          reason: "Agent is busy",
+          sinceMs: dueAt,
+          attempts: index + 1,
+          retryAtMs: atMs + delay,
+        },
+      });
+      expect(scheduler.receipts()).toHaveLength(1);
+      atMs += delay;
+      if (index === 5) {
+        await scheduler.restart(atMs + 1, { deferAgentWork: true });
+        expect(scheduler.job("waiting").state.nextRunAtMs).toBe(dueAt);
+        atMs += 2;
+      }
+      launch = scheduler.tick(atMs, atMs - now).launches[0]!;
+      expect(launch).toBeDefined();
     }
-    launch = scheduler.tick(atMs, atMs - now).launches[0]!;
-    expect(launch).toBeDefined();
+  } finally {
+    random.mockRestore();
   }
   finishRun(scheduler.storeKey, launch, atMs);
   expect(scheduler.job("waiting").state.admissionDeferred).toBeUndefined();
