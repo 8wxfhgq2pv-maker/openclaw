@@ -1,4 +1,3 @@
-/** Validates and normalizes provider plugin definitions before registry registration. */
 import { omitUndefinedFields } from "@openclaw/normalization-core/record-coerce";
 import { normalizeOptionalString } from "@openclaw/normalization-core/string-coerce";
 import { normalizeUniqueTrimmedStringList } from "@openclaw/normalization-core/string-normalization";
@@ -33,9 +32,14 @@ function normalizeProviderOAuthProfileIdRepairs(
   }
   const normalized = values
     .map((value) => {
-      const legacyProfileId = normalizeOptionalString(value?.legacyProfileId);
-      const promptLabel = normalizeOptionalString(value?.promptLabel);
-      if (!legacyProfileId && !promptLabel) {
+      if (!value || typeof value !== "object" || Array.isArray(value)) {
+        return null;
+      }
+      const { legacyProfileId: rawLegacyProfileId, promptLabel: rawPromptLabel } = value;
+      const legacyProfileId = normalizeOptionalString(rawLegacyProfileId);
+      const promptLabel = normalizeOptionalString(rawPromptLabel);
+      const usesProviderDefaults = rawLegacyProfileId === undefined && rawPromptLabel === undefined;
+      if (!legacyProfileId && !promptLabel && !usesProviderDefaults) {
         return null;
       }
       return {
@@ -95,7 +99,6 @@ function buildNormalizedWizardSetup(
   });
 }
 
-/** Normalizes provider plugin metadata and emits diagnostics for invalid public fields. */
 export function normalizeRegisteredProvider(params: {
   pluginId: string;
   source: string;
@@ -201,6 +204,8 @@ export function normalizeRegisteredProvider(params: {
     wizard: _ignoredWizard,
     docsPath: _ignoredDocsPath,
     aliases: _ignoredAliases,
+    deprecatedProfileIds: _ignoredDeprecatedProfileIds,
+    oauthProfileIdRepairs: _ignoredOAuthProfileIdRepairs,
     envVars: _ignoredEnvVars,
     catalog: _ignoredCatalog,
     ...restProvider

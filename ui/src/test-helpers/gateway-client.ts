@@ -27,12 +27,13 @@ export function createGatewayRequestMock(
 
 export function createTestGatewayClient(request: GatewayRequestHandler): GatewayBrowserClient {
   const client = new GatewayBrowserClient({ url: "ws://test.invalid" });
-  // Request stubs represent an authenticated client whose recovery scope has settled.
   Object.defineProperty(client, "recoveryScope", {
     configurable: true,
     get: () => "test-recovery-scope",
   });
   Object.defineProperty(client, "recoveryScopeReady", { configurable: true, get: () => true });
+  const connectSent = Promise.resolve(true);
+  Object.defineProperty(client, "connectSent", { configurable: true, get: () => connectSent });
   client.request = async <T = unknown>(
     ...args: Parameters<GatewayBrowserClient["request"]>
   ): Promise<T> => (await request(...args)) as T;

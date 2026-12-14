@@ -7,6 +7,7 @@ import { subscribeBrowserAuthRestored } from "../app/browser-http.ts";
 import type { ApplicationContext } from "../app/context.ts";
 import { resolveProfileAppearancePrefs } from "../app/server-prefs-profile.ts";
 import { useOptionalApplication } from "../lib/reactive/context.ts";
+import { observeDocumentRootAttributes } from "../lib/reactive/document-root-attributes.ts";
 import { listen } from "../lib/reactive/listener.ts";
 import { projectSource } from "../lib/reactive/projection.ts";
 import "../styles/session-background.css";
@@ -19,7 +20,6 @@ import type {
 import { backgroundImageReadIdentity, readBackgroundImage } from "./session-background-image.ts";
 import type { SessionBackgroundLayoutTarget } from "./session-background-layout-context.tsx";
 
-/** Observe layout changes, never scrolling or animation frames. */
 function createBackgroundFadeLayout(host: HTMLElement) {
   let observer: ResizeObserver | null = null;
   let targets: Element[] = [];
@@ -91,7 +91,23 @@ type BackgroundImageRequest = {
   client: ApplicationContext["gateway"]["snapshot"]["client"];
   controller: AbortController;
   url: string | null;
+  panes: number;
 };
+
+const loadedPhotos = new WeakMap<ApplicationContext, BackgroundImageRequest>();
+
+function releasePanePhoto(photo: BackgroundImageRequest | null) {
+  if (!photo || --photo.panes > 0) {
+    return;
+  }
+  photo.controller.abort();
+  if (photo.url) {
+    URL.revokeObjectURL(photo.url);
+  }
+  if (loadedPhotos.get(photo.context) === photo) {
+    loadedPhotos.delete(photo.context);
+  }
+}
 
 const FULL_BLEED_MAX_OPACITY = 0.7;
 
@@ -108,7 +124,6 @@ function backgroundSourceForSurface(
   return enabled && preference.visibility > 0 ? preference.source : { kind: "none" };
 }
 
-/** One decoration per presented pane, outside its transcript/draft scroll container. */
 export function SessionBackgroundContent(
   props: SessionBackgroundProps & { host: SessionBackground },
 ) {
@@ -150,7 +165,10 @@ export function SessionBackgroundContent(
   };
   const currentIdentity = () => {
     const source = currentSource();
-    return context() && props.presented && !accessibility?.matches && source?.kind === "custom"
+    return context() &&
+      (props.presented || request?.url) &&
+      !accessibility?.matches &&
+      source?.kind === "custom"
       ? backgroundImageReadIdentity(context()!, source.assetId)
       : null;
   };
@@ -170,15 +188,13 @@ export function SessionBackgroundContent(
   const releaseImage = (surface = props.surface) => {
     const prior = request;
     request = null;
-    prior?.controller.abort();
     setImage(undefined);
     if (prior?.url) {
-      // Clear private pixels in the owner notification, before deferred DOM work.
       imageElement?.removeAttribute("src");
       host.removeAttribute("data-painted");
       syncSurface(surface);
-      URL.revokeObjectURL(prior.url);
     }
+    releasePanePhoto(prior);
   };
   const retireChangedImage = (
     application: ApplicationContext | undefined,
@@ -221,30 +237,26 @@ export function SessionBackgroundContent(
     }),
   );
   onSettled(() => {
-    const observer = new MutationObserver(notify);
-    observer.observe(host.ownerDocument.documentElement, {
-      attributes: true,
-      attributeFilter: ["data-theme", "data-theme-mode", "data-theme-background"],
-    });
+    const stopTheme = observeDocumentRootAttributes(
+      host.ownerDocument,
+      ["data-theme", "data-theme-mode", "data-theme-background"],
+      notify,
+    );
     const stopAccessibility =
       accessibility &&
       listen(accessibility, "change", () => {
         releaseImage();
         notify();
       });
-    // A warm lazy renderer can settle before its host joins the outer Solid tree.
     queueMicrotask(() => {
       if (host.isConnected) {
         notify();
       }
     });
     return () => {
-      observer.disconnect();
+      stopTheme();
       stopAccessibility?.();
-      request?.controller.abort();
-      if (request?.url) {
-        URL.revokeObjectURL(request.url);
-      }
+      releasePanePhoto(request);
       request = null;
       surfaceElement?.removeAttribute("data-background-custom");
       surfaceElement?.removeAttribute("data-background-painted");
@@ -256,7 +268,6 @@ export function SessionBackgroundContent(
     const source = currentSource();
     const fullBleed = preference()?.presentation === "full-bleed";
     const visible = props.presented && !accessibility?.matches;
-    // Direct Solid mounts compute before the bridge host inherits its palette.
     if (visible && source?.kind === "custom" && host.isConnected) {
       const key = backgroundPaletteKey(host);
       if (paletteKey !== key) {
@@ -265,7 +276,6 @@ export function SessionBackgroundContent(
       }
     }
     const visibility = preference()?.visibility ?? 0;
-    // Plugin artwork is pre-dimmed like an upload; only bundled art needs the Full bleed cap.
     const pluginArtwork = host.ownerDocument.documentElement.dataset.themeBackground === "plugin";
     const opacity =
       source?.kind === "theme"
@@ -321,17 +331,28 @@ export function SessionBackgroundContent(
       ) {
         return;
       }
+      const loaded = loadedPhotos.get(state.context);
+      if (
+        loaded?.url &&
+        loaded.identity === state.identity &&
+        loaded.client === state.context.gateway.snapshot.client
+      ) {
+        loaded.panes++;
+        request = loaded;
+        setImage(loaded.url);
+        return;
+      }
       const pending: BackgroundImageRequest = {
         identity: state.identity,
         context: state.context,
         client: state.context.gateway.snapshot.client,
         controller: new AbortController(),
         url: null,
+        panes: 1,
       };
       request = pending;
       void readBackgroundImage(state.context, state.source.assetId, {
         signal: pending.controller.signal,
-        // The reader rechecks gateway/profile identity; this effect retires presentation changes.
         isCurrent: () => host.isConnected && request === pending,
       })
         .then((url) => {
@@ -340,11 +361,10 @@ export function SessionBackgroundContent(
             return;
           }
           pending.url = url;
+          loadedPhotos.set(pending.context, pending);
           setImage(url);
         })
-        .catch(() => {
-          /* Missing/deleted/offline images leave the theme-colored canvas. */
-        });
+        .catch(() => {});
     },
   );
   return (
@@ -362,7 +382,7 @@ export function SessionBackgroundContent(
             style={{ opacity: String(view().opacity) }}
             src={image()}
             alt=""
-            decoding="async"
+            decoding="auto"
             draggable="false"
             onError={() => {
               failedIdentity = request?.identity ?? null;

@@ -22,6 +22,7 @@ import { copyTreeCloseOnExec } from "../helpers/close-on-exec-copy.js";
 import { cleanupTempDirs, useAutoCleanupTempDirTracker } from "../helpers/temp-dir.js";
 import { assertFixtureProcessGroupStopped } from "./exited-descendant-reaper.test-support.js";
 import { createMainRefreshFixture } from "./pr-main-refresh.test-support.js";
+import type { validReview } from "./pr-review-artifact-fixture.js";
 
 const tempDirs = useAutoCleanupTempDirTracker(afterEach);
 const setupSnapshots = useAutoCleanupTempDirTracker(afterAll);
@@ -45,7 +46,6 @@ function fixture() {
     return f;
   }
   const { fixture: f, snapshot, env } = completedSetup;
-  // Restore the original root so Git worktree links and private handoff paths remain valid.
   rmSync(f.root, { recursive: true, force: true });
   copyTreeCloseOnExec(snapshot, f.root);
   restoredRoots.add(f.root);
@@ -103,8 +103,6 @@ describePosix("native PR main refresh boundaries", () => {
     const observations = join(root, "backend.log");
     mkdirSync(bin);
     writeFileSync(observations, "");
-    // Model a configured wrapper that resolves its backend from PATH. Bound
-    // reentry so a regression reports the cycle instead of hanging the suite.
     writeFileSync(
       join(bin, "git"),
       `#!${process.execPath}
@@ -150,7 +148,6 @@ process.exit(result.status ?? 1);
     );
     vi.stubEnv("PATH", `${bin}${delimiter}${originalPath ?? ""}`);
     try {
-      // This temporary configured wrapper must not enter the shared setup cache.
       const f = createMainRefreshFixture(tempDirs.make("openclaw-pr-main-refresh-"));
       const result = f.run("review-checkout-main");
       expect(result.status, result.stdout + result.stderr).toBe(0);
@@ -295,6 +292,29 @@ process.exit(result.status ?? 1);
     },
   );
 
+  it("acquires the same head when its fresh owner observation adds a profile name", () => {
+    const f = fixture();
+    const owner = { id: "U_fixture", login: "fixture", is_bot: false };
+    const before = { ...f.metadata, headRepositoryOwner: owner };
+    const after = {
+      ...f.metadata,
+      headRepositoryOwner: {
+        ...owner,
+        node_id: owner.id,
+        type: "User",
+        name: "Profile Name",
+      },
+    };
+    f.configure({ metadata: after });
+    const metadata = readFileSync(join(f.local, "pr-meta.json"));
+    const result = f.shell(
+      `cd .worktrees/pr-42\nfetch_pr_head 42 ${f.head} refs/heads/pr-42 '${JSON.stringify(before)}'`,
+    );
+    expect(result.status, result.stdout + result.stderr).toBe(0);
+    expect(f.git(f.canonical, "rev-parse", "refs/heads/pr-42")).toBe(f.head);
+    expect(readFileSync(join(f.local, "pr-meta.json"))).toEqual(metadata);
+  });
+
   it.each([
     { command: "prepare-init", boundary: "oid" },
     { command: "prepare-init", boundary: "branch" },
@@ -378,6 +398,45 @@ process.exit(result.status ?? 1);
     },
   );
 
+  it.each(["ready", "correction"])("reuses admitted worktree entry for %s preparation", (mode) => {
+    const f = fixture();
+    const reviewPath = join(f.local, "review.json");
+    if (mode === "correction") {
+      const review = JSON.parse(readFileSync(reviewPath, "utf8")) as ReturnType<typeof validReview>;
+      review.recommendation = "NEEDS WORK";
+      review.findings = [
+        {
+          id: "F1",
+          severity: "IMPORTANT",
+          title: "Fixture defect",
+          area: "src/subject.ts",
+          fix: "Repair fixture",
+        },
+      ];
+      writeFileSync(reviewPath, JSON.stringify(review));
+    }
+    const incomingReview = readFileSync(reviewPath, "utf8");
+    const result = f.shell(
+      [
+        "eval \"$(declare -f enter_worktree | sed '1s/enter_worktree/observed_enter_worktree/')\"",
+        "entries=0",
+        'enter_worktree() { entries=$((entries + 1)); observed_enter_worktree "$@"; }',
+        `prepare_init 42 "" ${mode}`,
+        'printf "worktree-entries=%s\\n" "$entries"',
+      ].join("\n"),
+      { supervised: true },
+    );
+    expect(result.status, result.stdout + result.stderr).toBe(0);
+    expect(result.stdout).toContain("worktree-entries=1\n");
+    expect(f.git(f.worktree, "branch", "--show-current")).toBe("pr-42-prep");
+    expect(f.git(f.worktree, "rev-parse", "HEAD")).toBe(f.head);
+    expect(readFileSync(reviewPath, "utf8")).toBe(incomingReview);
+    expect(readFileSync(join(f.local, "prep-context.env"), "utf8")).toContain(
+      `PREP_REVIEW_MODE=${mode}\n`,
+    );
+    expect(f.events().filter((event) => event.kind === "main-fetch")).toHaveLength(1);
+  });
+
   it.each(["staged", "unstaged", "untracked", "unmerged"])(
     "refuses same-head preparation with %s foreign state",
     (state) => {
@@ -415,7 +474,6 @@ process.exit(result.status ?? 1);
   it.each(["detach", "fetch"])("recovers preparation after failed %s handoff", (failure) => {
     const f = fixture();
     f.git(f.worktree, "checkout", "-B", "pr-42", f.head);
-    // A symbolic destination still needs the canonical fetch path.
     if (failure === "fetch") {
       f.git(f.canonical, "symbolic-ref", "refs/heads/pr-42", "refs/heads/topic");
     }
@@ -438,7 +496,6 @@ process.exit(result.status ?? 1);
         branch: null,
       });
     }
-    // The failed handoff drained, so its supervisor released the lock; the journal keeps custody.
     expect(failed.stderr).toContain("Released the operation lock for PR #42");
     expect(f.git(f.canonical, "for-each-ref", "refs/openclaw/pr-operation-locks")).toBe("");
     f.configure({ failDetach: false, failPrFetch: false });
@@ -519,8 +576,6 @@ process.exit(result.status ?? 1);
       "control.metadata.headRefOid = process.argv[2]",
       "fs.writeFileSync(file, JSON.stringify(control))",
     ].join(";");
-    // Allow exactly this publication through real Git, then expose its new
-    // PR ref and metadata through the existing synthetic GitHub boundary.
     writeFileSync(
       gitShim,
       `#!/bin/sh
@@ -911,7 +966,6 @@ ${readFileSync(gitShim, "utf8")}
           beforeConfig,
         );
       }
-      // Explicit object hydration must still retrieve bytes omitted by ref filtering.
       f.git(
         f.canonical,
         "fetch",
@@ -924,6 +978,67 @@ ${readFileSync(gitShim, "utf8")}
       expect(localObjects()).toContain(largeBlob);
     },
   );
+
+  it("rejects unsupported local-only Git before acquiring a merge commit", () => {
+    const f = fixture();
+    f.configure({ unsupportedNoLazy: true });
+    const before = f.events().length;
+    const result = f.shell(
+      `cd .worktrees/pr-42\nMERGE_REPO_URL=https://github.com/fixture/repo merge_outcome_require_commit ${f.main} main`,
+    );
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain("requires Git with --no-lazy-fetch support");
+    expect(
+      f
+        .events()
+        .slice(before)
+        .filter((event) => event.args?.some((arg) => arg === "cat-file" || arg === "fetch")),
+    ).toEqual([]);
+  });
+
+  it("fetches pinned authoritative commits as promisor packs without a promisor history walk", () => {
+    const f = createMainRefreshFixture(tempDirs.make("openclaw-pr-authoritative-filter-"), {
+      partialCloneFilter: "blob:none",
+    });
+    const authority = join(f.root, "authority.git");
+    f.git(f.root, "clone", "--bare", f.origin, authority);
+    f.git(authority, "config", "uploadpack.allowFilter", "true");
+    const author = join(f.root, "author");
+    f.git(authority, "worktree", "add", "--detach", author, f.main);
+    f.git(author, "config", "user.name", "OpenClaw Test");
+    f.git(author, "config", "user.email", "test@example.invalid");
+    writeFileSync(join(author, "authoritative.txt"), "authoritative\n");
+    f.git(author, "add", "authoritative.txt");
+    f.git(author, "commit", "-qm", "test: authoritative main");
+    const commit = f.git(author, "rev-parse", "HEAD");
+    const blob = f.git(author, "rev-parse", "HEAD:authoritative.txt");
+    expect(() => f.git(f.origin, "cat-file", "-e", commit)).toThrow();
+    const url = "https://github.com/authority/repo";
+    f.git(f.canonical, "config", `url.${authority}.insteadOf`, url);
+
+    const commonConfig = join(f.canonical, ".git", "config");
+    const beforeConfig = readFileSync(commonConfig, "utf8");
+    const sharedFetchHead = join(f.canonical, ".git", "FETCH_HEAD");
+    writeFileSync(sharedFetchHead, "unrelated shared checkpoint\n");
+    const trace = join(f.root, "git-trace");
+    const result = f.shell(
+      `cd .worktrees/pr-42\nMERGE_REPO_URL=${url} GIT_TRACE=${trace} merge_outcome_require_commit ${commit} main`,
+    );
+    expect(result.status, result.stdout + result.stderr).toBe(0);
+
+    expect(readFileSync(trace, "utf8")).not.toContain("--exclude-promisor-objects");
+    const objects = f.git(
+      f.canonical,
+      "cat-file",
+      "--batch-all-objects",
+      "--batch-check=%(objectname)",
+    );
+    expect(objects).toContain(commit);
+    expect(objects).not.toContain(blob);
+    expect(f.git(f.canonical, "rev-parse", "refs/remotes/origin/main")).toBe(f.main);
+    expect(readFileSync(sharedFetchHead, "utf8")).toBe("unrelated shared checkpoint\n");
+    expect(readFileSync(commonConfig, "utf8")).toBe(beforeConfig);
+  });
 
   it("records the selected baseline and candidate without losing fresh private main checkpoints", () => {
     const f = fixture();
@@ -980,7 +1095,7 @@ ${readFileSync(gitShim, "utf8")}
     (fault) => {
       const f = fixture();
       f.enableReviewTests();
-      expect(f.run("review-checkout-main").status).toBe(0);
+      expect(f.shell("review_checkout_main 42").status).toBe(0);
       const modePath = join(f.local, "review-mode.env");
       let mode = readFileSync(modePath, "utf8");
       if (fault === "missing" || fault === "inherited") {
@@ -1027,7 +1142,7 @@ ${readFileSync(gitShim, "utf8")}
     const f = fixture();
     f.enableReviewTests();
     if (mode === "main") {
-      expect(f.run("review-checkout-main").status).toBe(0);
+      expect(f.shell("review_checkout_main 42").status).toBe(0);
     }
     const metaPath = join(f.local, "pr-meta.env");
     let meta = readFileSync(metaPath, "utf8");
@@ -1078,7 +1193,7 @@ ${readFileSync(gitShim, "utf8")}
     const f = fixture();
     if (command === "review_tests") {
       f.enableReviewTests();
-      expect(f.run("review-checkout-main").status).toBe(0);
+      expect(f.shell("review_checkout_main 42").status).toBe(0);
     }
     const result = f.shell(`
 printf() {
@@ -1409,7 +1524,6 @@ read -r release < "$OPENCLAW_TEST_FETCH_HOLD"
           controller.kill("SIGTERM");
         }
         await exited;
-        // Unblock a pending FIFO open/read even if the wrapper exited before the handshake.
         const fd = openSync(readyPath, constants.O_RDWR);
         writeSync(fd, "\n");
         closeSync(fd);
@@ -1452,7 +1566,6 @@ read -r release < "$OPENCLAW_TEST_FETCH_HOLD"
     (strict) => {
       const f = fixture();
       f.seedPreparedMerge();
-      // This case owns the nonhosted watcher's post-wait refresh contract.
       writeFileSync(join(f.local, "gates.env"), "GATES_MODE=full\n");
       f.configure({ moveAtCi: true });
       if (strict) {

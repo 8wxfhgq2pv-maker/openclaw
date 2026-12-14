@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { afterEach, expect, it } from "vitest";
+import { listDirectoryTreeStrictSync } from "../../src/infra/directory-walk.js";
 import { useAutoCleanupTempDirTracker } from "../helpers/temp-dir.js";
 
 const tempDirs = useAutoCleanupTempDirTracker(afterEach);
@@ -19,12 +20,10 @@ function fixture(format = "esm", declaration = "peerDependencies") {
   const write = (relative: string, content: string) => writeFile(root, relative, content);
   fs.mkdirSync(path.join(root, "src"));
   write("pnpm-workspace.yaml", "packages:\n  - extensions/*\n");
-  // Setup runs source tooling with workspace aliases; native children below do not load tsx.
   writeFile(root, "tsconfig.json", {
     extends: path.resolve(import.meta.dirname, "../../tsconfig.json"),
   });
   write("tsconfig.native.json", "{}\n");
-  // The supported host predates the private FFmpeg and playback facades.
   const sdk = {
     "text-utility-runtime": "export {};\n",
     "media-runtime": 'export function resolveFfmpegBin() { return "host"; }\n',
@@ -110,8 +109,13 @@ function nativeImport(root: string, entry: string, format: string) {
 function snapshot(root: string, directories: string[]) {
   const entries: Record<string, { mtime: bigint; hash: string | null }> = {};
   for (const directory of directories) {
-    for (const name of ["", ...fs.readdirSync(path.join(root, directory), { recursive: true })]) {
-      const relative = path.join(directory, String(name));
+    for (const name of [
+      "",
+      ...listDirectoryTreeStrictSync(path.join(root, directory)).map(
+        (walkEntry) => walkEntry.relativePath,
+      ),
+    ]) {
+      const relative = path.join(directory, name);
       const target = path.join(root, relative);
       const stat = fs.statSync(target, { bigint: true });
       const content = stat.isFile() ? fs.readFileSync(target) : null;

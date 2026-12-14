@@ -97,6 +97,9 @@ async function copyPostinstallFixture(packageRoot: string) {
     "scripts/postinstall-bundled-plugins.mjs",
     "scripts/lib/package-lifecycle-marker.mjs",
     "scripts/lib/fs-safe-prebuild.mjs",
+    "scripts/lib/fs-safe-npm-cli-preload.generated.mjs",
+    "scripts/lib/fs-safe-npm-cli-protocol.mjs",
+    "runtime-process-bootstrap.generated.mjs",
     "scripts/windows-cmd-helpers.mjs",
   ]) {
     const destination = path.join(packageRoot, relativePath);
@@ -454,7 +457,6 @@ describe("bundled plugin postinstall", () => {
     const sentinel = path.join(targetDir, "sentinel.js");
     await fs.writeFile(sentinel, "outside data\n");
     const link = at("dist", ...(kind === "entry" ? ["escape"] : []));
-    // Directory junctions require no Windows symlink privilege.
     await fs.symlink(targetDir, link, "junction");
 
     expect(() => pruneInstalledPackageDist({ packageRoot, expectedFiles: new Set() })).toThrow(
@@ -484,7 +486,6 @@ describe("bundled plugin postinstall", () => {
       "installed dist scan exceeded 1 filesystem entries; refusing to scan unbounded package contents",
     );
     expect(await fs.readFile(at("dist", file), "utf8")).toBe("keep\n");
-    // npm upgrades hold old+new content-hashed output; retain several-times headroom.
     expect(MAX_INSTALLED_DIST_SCAN_ENTRIES).toBeGreaterThanOrEqual(100_000);
   });
 

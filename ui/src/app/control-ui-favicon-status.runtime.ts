@@ -14,6 +14,7 @@ import {
   invalidateControlUiFaviconPalette,
 } from "./control-ui-environment-presentation.runtime.ts";
 import { connectControlUiFaviconArtwork } from "./control-ui-favicon-artwork.runtime.ts";
+import { controlUiPaletteStyle } from "./control-ui-palette-style.ts";
 import { gatewayPresentationScope } from "./gateway-presentation-scope.ts";
 import { canUseQuestionPrompts } from "./question-prompt-client.ts";
 import {
@@ -71,7 +72,6 @@ export function connectControlUiFavicon(
     synchronizeScope();
     const snapshot = context.gateway.snapshot;
     let working = false;
-    // Chat owns these live panes; the favicon adapter aggregates their reported run activity.
     for (const pane of readPanes()) {
       const activity = pane.runActivity;
       const completion = activity?.completion;
@@ -93,7 +93,6 @@ export function connectControlUiFavicon(
       }
     }
     const sessionResult = context.sessions.state.result;
-    // Reconnect hydration can temporarily leave the roster unavailable.
     if (snapshot.phase === "connected" && sessionResult) {
       const nextActive = new Map<string, string | undefined>();
       for (const row of sessionResult.sessions) {
@@ -118,8 +117,6 @@ export function connectControlUiFavicon(
           unread = true;
         }
       }
-      // Only an observed active session becoming authoritatively done is unread;
-      // list eviction, failure, and old completed rows do not announce completion.
       activeRosterSessions = nextActive;
     }
     if (document.visibilityState === "visible") {
@@ -166,7 +163,6 @@ export function connectControlUiFavicon(
     synchronize();
   }
 
-  // Track completion transitions and write the document favicon outside Solid rendering.
   const stops = [
     context.gateway.subscribe(synchronizeGateway),
     context.gateway.subscribeEvents((event) => handleQuestionPromptEvent(questions, event)),
@@ -178,26 +174,9 @@ export function connectControlUiFavicon(
     listen(shell, CHAT_PANE_LIFECYCLE_CHANGED_EVENT, synchronize),
   ];
   const root = document.documentElement;
-  // Shell geometry and its derived chrome color cannot change favicon colors.
-  // Read inline declarations without forcing style for unrelated route commits.
-  const paletteStyle = () =>
-    JSON.stringify(
-      [...root.style]
-        .filter(
-          (property) =>
-            property !== "--shell-viewport-height" &&
-            property !== "--shell-safe-area-bottom" &&
-            property !== "--control-ui-system-chrome-background",
-        )
-        .map((property) => [
-          property,
-          root.style.getPropertyValue(property),
-          root.style.getPropertyPriority(property),
-        ]),
-    );
-  let previousPaletteStyle = paletteStyle();
+  let previousPaletteStyle = controlUiPaletteStyle(root);
   const palette = new MutationObserver((records) => {
-    const nextPaletteStyle = paletteStyle();
+    const nextPaletteStyle = controlUiPaletteStyle(root);
     if (
       records.every((record) => record.attributeName === "style") &&
       nextPaletteStyle === previousPaletteStyle

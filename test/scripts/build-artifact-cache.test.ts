@@ -156,7 +156,6 @@ describe("native owner content records", () => {
   it("ignores tool scratch churn under installed roots", () => {
     const f = fixture(true, roots, "compiler");
     const run = f.prepare();
-    // Sibling config loads mint these between the before and seal walks.
     f.write("node_modules/.vite-temp/vitest.config.ts.timestamp-1-a.mjs", "export default {};");
     const record = f.seal(run);
     expect(f.matches(record)).toBe(true);
@@ -201,10 +200,10 @@ describe("native owner content records", () => {
     expect(matches()).toBe(true);
     const relocated = fs.realpathSync.native(roots.make("native-boundary-relocated-"));
     fs.cpSync(f.root, relocated, { recursive: true, mode: fs.constants.COPYFILE_FICLONE });
-    // Relocation may change enumeration order without changing membership.
     const readdir = fs.readdirSync;
     const reordered = vi
       .spyOn(fs, "readdirSync")
+      // oxlint-disable-next-line openclaw-boundaries/no-recursive-readdir -- Transparent ordering spy over nonrecursive artifact-owner calls.
       .mockImplementation((target, options) => readdir(target, options).toReversed());
     try {
       expect(f.matches(record, relocated, Object.keys(record.outputs), "dist")).toBe(true);
@@ -252,7 +251,6 @@ describe("native owner content records", () => {
     it.each(Object.entries(mutations))(
       "rejects %s against a real native record",
       (_name, mutate) => {
-        // Restore the same native generation before each independent invalidation.
         fs.rmSync(f.root, { recursive: true, force: true });
         fs.cpSync(baseline, f.root, { recursive: true, mode: fs.constants.COPYFILE_FICLONE });
         const matches = () =>
@@ -275,8 +273,6 @@ describe("native owner content records", () => {
     const external = path.join(fs.realpathSync(roots.make("external-declaration-")), "value.d.ts");
     fs.copyFileSync(f.file(declaration), external);
     fs.unlinkSync(f.file(declaration));
-    // This consumed path is outside topology discovery, so byte equality alone
-    // would accept the old receipt after the file starts resolving elsewhere.
     fs.symlinkSync(external, f.file(declaration), "file");
     expect(f.matches(record)).toBe(false);
   });

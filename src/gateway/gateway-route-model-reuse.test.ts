@@ -26,8 +26,6 @@ type Counts = Record<string, { resolve: number; prepare: number }>;
 const byProvider = <T>(value: (provider: string) => T, suffix = "") =>
   Object.fromEntries(PROVIDERS.map((provider) => [`${provider}${suffix}`, value(provider)]));
 
-// This fixture records calls through the public provider and Gateway APIs. Its
-// model output remains deterministic; observation never changes routing policy.
 async function writeProviderProbe(pluginDir: string, signal: AbortSignal) {
   signal.throwIfAborted();
   await fs.mkdir(pluginDir, { recursive: true });
@@ -135,10 +133,10 @@ it(
     let instance: OpenClawTestInstance | undefined;
     let client: Awaited<ReturnType<typeof acquireGatewayTestClient>> | undefined;
     let providerListening = false;
-    const proof = await runQaGatewayTestFixture(
+    await runQaGatewayTestFixture(
       context,
       async ({ signal, verifyCleanup }) => {
-        const head = await verifyBuiltGatewayHead(repoRoot, signal);
+        await verifyBuiltGatewayHead(repoRoot, signal);
         await new Promise<void>((resolve, reject) => {
           server.once("error", reject);
           server.listen(0, "127.0.0.1", () => {
@@ -268,11 +266,8 @@ it(
         );
         signal.throwIfAborted();
         const request = createFixtureRequest(client, signal);
-        // Measure reuse after startup publication has settled its runtime facts.
         const refreshCatalog = () =>
           request("models.list", { agentId: "main", view: "all", refresh: true });
-        // A startup publication can supersede this refresh; follow the documented
-        // one-retry contract for retryable catalog supersession, as the Control UI does.
         await refreshCatalog().catch((error: unknown) => {
           if (
             !isGatewayProtocolResponseError(error) ||
@@ -362,7 +357,6 @@ it(
           await turn(PROVIDERS[1], "dynamic"),
           await turn(PROVIDERS[1], "dynamic"),
         ] as const;
-        // Keep eviction boundaries ordered; only independent middle keys share the Gateway.
         await turn(PROVIDERS[0], capacityModelId(0));
         for (let index = 1; index < 63; index += 4) {
           const batch = await Promise.allSettled(
@@ -391,7 +385,6 @@ it(
         for (const model of updatedDefinitions) {
           model.maxTokens = 2048;
         }
-        // config.patch acknowledges a hot write only after runtime application.
         await request(
           "config.patch",
           {
@@ -415,7 +408,7 @@ it(
             { timeout: 30_000 },
           )
           .toBe(true);
-        const afterReload = await turn(PROVIDERS[0], capacityModelId(64));
+        await turn(PROVIDERS[0], capacityModelId(64));
         expect(requests.at(-1)?.maxTokens).toBe("2048");
         expect(gateway.child?.pid).toBe(gatewayPid);
         expect(dynamic[0].prepare).toBeGreaterThan(0);
@@ -423,17 +416,6 @@ it(
         expect(stable[0].resolve).toBeGreaterThan(0);
         expect(stable[1].resolve).toBeLessThan(stable[0].resolve);
         expect(requests).toHaveLength(76);
-        return {
-          head,
-          gatewayPid,
-          stable,
-          dynamic,
-          afterReload,
-          requests: requests.length,
-          responseTextVerified: true,
-          generationHeader: "1024→2048",
-          sameGatewayProcess: true,
-        };
       },
       async () => {
         await client?.stopAndWait({ timeoutMs: 1_000 });
@@ -464,6 +446,5 @@ it(
       },
     );
     context.signal.throwIfAborted();
-    console.info("[route-model-runtime-proof]", JSON.stringify(proof));
   },
 );

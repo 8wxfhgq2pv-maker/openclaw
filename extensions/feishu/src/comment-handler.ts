@@ -204,7 +204,7 @@ export async function handleFeishuCommentEvent(
     dmScope: "per-account-channel-peer",
   });
   const bodyForAgent = `[message_id: ${turn.messageId}]\n${turn.prompt}`;
-  const rawBody = turn.targetReplyText ?? turn.rootCommentText ?? turn.prompt;
+  const rawBody = turn.senderReplyText ?? "";
   const conversationLabel = turn.documentTitle
     ? `Feishu comment · ${turn.documentTitle}`
     : "Feishu comment";
@@ -234,7 +234,6 @@ export async function handleFeishuCommentEvent(
     reply: {
       to: commentTarget,
       originatingTo: commentTarget,
-      // Comment-aware tools use the inbound reply id as the native thread id.
       messageThreadId: turn.replyId,
     },
     message: { body: bodyForAgent, bodyForAgent, rawBody, commandBody: rawBody },
@@ -332,7 +331,7 @@ export async function handleFeishuCommentEvent(
       });
     },
     onError: (err, info) => {
-      runtime.error?.(
+      runtime.error(
         `feishu[${account.accountId}]: comment dispatcher failed kind=${info.kind} comment=${turn.commentId}: ${String(err)}`,
       );
     },

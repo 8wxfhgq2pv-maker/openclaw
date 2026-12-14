@@ -1,5 +1,5 @@
 import { mkdir } from "node:fs/promises";
-import { createServer, type ViteDevServer } from "vite";
+import type { ViteDevServer } from "vite";
 import { expect, it } from "vitest";
 import { replaceSessionEntrySync } from "../../../src/config/sessions/session-accessor.ts";
 import type { GatewayServer } from "../../../src/gateway/server-public.ts";
@@ -21,7 +21,8 @@ import {
 } from "../test-helpers/control-ui-e2e-readiness.ts";
 import { controlUiSessionUrl, pauseVirtualClock } from "../test-helpers/control-ui-e2e.ts";
 import { createControlUiE2eSuite } from "./control-ui-e2e-suite.test-support.ts";
-import { deviceGatewayEnv } from "./device-gateway.test-support.ts";
+import { deviceGatewayEnv } from "./device-gateway-env.test-support.ts";
+import { createGatewayProxy, gatewayProxyRoute } from "./gateway-proxy.test-support.ts";
 
 declare global {
   interface Window {
@@ -104,27 +105,8 @@ suite.define(() => {
         controlUiEnabled: false,
         sidecarStartup: "defer",
       });
-      proxy = await createServer({
-        configFile: false,
-        envFile: false,
-        root: state.workspaceDir,
-        appType: "custom",
-        logLevel: "error",
-        server: {
-          host: "127.0.0.1",
-          port: 0,
-          proxy: {
-            "/": {
-              target: "http://127.0.0.1:" + port,
-              ws: true,
-              headers: {
-                "x-forwarded-for": "192.0.2.10",
-                "x-forwarded-proto": "http",
-                "x-forwarded-user": email,
-              },
-            },
-          },
-        },
+      proxy = await createGatewayProxy(state.workspaceDir, {
+        "/": gatewayProxyRoute(port, email),
       });
       await proxy.listen();
       const proxyUrl = proxy.resolvedUrls?.local[0];
@@ -161,8 +143,6 @@ suite.define(() => {
             },
           );
           await evaluateControlUiContext(page, (context) => {
-            // Observe after the app's consumers have installed their debounce,
-            // not merely after CDP receives the raw WebSocket frame.
             context.gateway.subscribeEvents((event) => {
               const payload = event.payload as
                 | { sessionKey?: string; session?: { hasActiveRun?: boolean } }
@@ -179,8 +159,6 @@ suite.define(() => {
           await page.clock.install();
           await pauseVirtualClock(page);
           const clockStartedAt = await page.evaluate(() => Date.now());
-          // Real runtime owners produce the liveness and sessions.changed events;
-          // no mocked count response or paid inference is involved.
           for (const [index, key] of keys.entries()) {
             const runId = runIds[index]!;
             const context = {
@@ -205,8 +183,6 @@ suite.define(() => {
           await page.mouse.move(900, 600);
           await expect
             .poll(async () => {
-              // Real count replies can arrive after the collection-window jump.
-              // Drain their presentation frame without resuming fallback timers.
               await page.clock.runFor(20);
               return person.getAttribute("aria-description");
             })
@@ -230,7 +206,6 @@ suite.define(() => {
               return person.getAttribute("aria-description");
             })
             .toContain("13 open sessions, 0 running");
-          // A passing count must not be healed by the separate minute fallback.
           expect((await page.evaluate(() => Date.now())) - clockStartedAt).toBeLessThan(60_000);
           await page.clock.resume();
         },

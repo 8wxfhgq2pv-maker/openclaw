@@ -1,6 +1,5 @@
 import type { CliDeps } from "../cli/deps.types.js";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
-import { runCronIsolatedAgentTurn } from "../cron/isolated-agent.js";
 import type { CronServiceDeps } from "../cron/service/state.js";
 import { executeScheduledPluginCommandDispatch } from "../plugins/plugin-command-runtime.js";
 import { listPluginCommandScheduleHosts } from "../plugins/plugin-command-schedule-hosts.js";
@@ -16,10 +15,6 @@ type GatewayCronAgentParams = {
   resolvePluginRegistry?: () => PluginRegistry | undefined;
 };
 
-/**
- * Agent-job deps of the Gateway cron service: the runner, and the loaded plugin instances the
- * scheduler claim can re-arm restartable command schedules onto.
- */
 export function createGatewayCronAgentDeps(
   params: GatewayCronAgentParams,
 ): Pick<CronServiceDeps, "runIsolatedAgentJob" | "resolvePluginCommandScheduleHosts"> {
@@ -30,8 +25,7 @@ export function createGatewayCronAgentDeps(
   };
 }
 
-/** Select the reserved command path before any ordinary cron prompt processing. */
-export function createGatewayCronAgentJobRunner(
+function createGatewayCronAgentJobRunner(
   params: GatewayCronAgentParams,
 ): CronServiceDeps["runIsolatedAgentJob"] {
   return async (request) => {
@@ -48,6 +42,7 @@ export function createGatewayCronAgentJobRunner(
     if (pluginCommandResult) {
       return pluginCommandResult;
     }
+    const { runCronIsolatedAgentTurn } = await import("../cron/isolated-agent.js");
     return await runCronIsolatedAgentTurn({
       ...request,
       cfg,

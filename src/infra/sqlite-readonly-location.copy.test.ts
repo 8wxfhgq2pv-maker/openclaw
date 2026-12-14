@@ -7,15 +7,17 @@ import { __setFsSafeTestHooksForTest } from "@openclaw/fs-safe/test-hooks";
 import { afterEach, expect, it, vi } from "vitest";
 import { useAutoCleanupTempDirTracker } from "../../test/helpers/temp-dir.js";
 import { resolveTestNodeExecPath } from "../test-utils/node-process.js";
+import { listDirectoryTreeStrictSync } from "./directory-walk.js";
 import { requireNodeSqlite } from "./node-sqlite.js";
 import * as sqliteCopy from "./sqlite-file-copy.js";
 import {
-  inspectSqliteSchemaHeaderInProcess,
   prepareSqliteReadOnlyCopyInProcess,
   prepareSqliteReadOnlyLocationInProcess,
   prepareSqliteReadOnlyLocationSyncInProcess,
 } from "./sqlite-readonly-location.js";
+import { inspectSqliteSchemaHeaderInProcess } from "./sqlite-schema-header-inspection.js";
 import { MAX_SNAPSHOT_ATTEMPTS } from "./sqlite-snapshot-policy.js";
+import { createSqliteSnapshotStagingDirectorySync } from "./sqlite-snapshot-staging.js";
 import { readDatabasePathIdentitySync } from "./sqlite-worker-identity.js";
 
 const MIB = 1024 * 1024;
@@ -137,11 +139,10 @@ function afterPrivateCopy(stagingRoot: string, operation: (pathname: string) => 
   const fsync = fs.fsyncSync.bind(fs);
   vi.spyOn(fs, "fsyncSync").mockImplementation((descriptor) => {
     fsync(descriptor);
-    // Native cloning returns an owned fd without going through fs.openSync.
     const copied = fs.fstatSync(descriptor, { bigint: true });
-    const target = fs
-      .readdirSync(stagingRoot, { recursive: true })
-      .map((entry) => path.join(stagingRoot, String(entry)))
+    const target = listDirectoryTreeStrictSync(stagingRoot)
+      .map((walkEntry) => walkEntry.relativePath)
+      .map((entry) => path.join(stagingRoot, entry))
       .find((pathname) => {
         const current = fs.statSync(pathname, { bigint: true });
         return current.isFile() && current.dev === copied.dev && current.ino === copied.ino;
@@ -208,7 +209,7 @@ it("rejects a changed main image beside an empty WAL", () => {
 
   expect(() =>
     prepareSqliteReadOnlyLocationSyncInProcess(fixture.sourcePath, fixture.stagingRoot),
-  ).toThrow(/did not stabilize/);
+  ).toThrow(/reason=main-changed-during-copy, attempts=10/);
   expect(fs.readdirSync(fixture.stagingRoot)).toEqual([]);
 });
 
@@ -290,7 +291,6 @@ it.each(["replacement", "disappearance"])(
     const open = fs.openSync.bind(fs);
     let injected = false;
     vi.spyOn(fs, "openSync").mockImplementation((pathname, flags, mode) => {
-      // The guarded helper uses native read flags after our named-path pin.
       if (!injected && String(pathname) === canonicalSource && typeof flags === "number") {
         injected = true;
         fs.renameSync(fixture.sourcePath, original);
@@ -425,9 +425,7 @@ it.each(["raw-copy", "online-backup"] as const)(
     expect(error).toBeInstanceOf(AggregateError);
     expect(error).toMatchObject({
       message: expect.stringContaining(
-        mode === "raw-copy"
-          ? "SQLite journal state changed while copying"
-          : "SQLite destination is read-only",
+        mode === "raw-copy" ? "reason=journal-state-changed" : "SQLite destination is read-only",
       ),
     });
     if (!(error instanceof AggregateError)) {
@@ -470,7 +468,6 @@ it.each([512])("preserves a malformed catalog beside a cold %i-byte journal", (b
   const before = snapshotSqliteFamily(fixture.sourcePath);
   const prepared = fixture.prepare();
   try {
-    // The consumer, not snapshot preparation, owns catalog diagnostics and repair.
     withDatabase(
       prepared.location,
       (snapshot) => {
@@ -594,7 +591,6 @@ it.each(["append", "restart"] as const)("captures a committed prefix across WAL 
         }
       });
     } else {
-      // PASSIVE leaves a restarted generation followed by stale frames.
       expect(capturedWalBytes).toBeGreaterThan(MIB);
       afterPrivateCopy(fixture.stagingRoot, (target) => {
         if (target.endsWith("-wal")) {
@@ -664,7 +660,6 @@ it("rejects a reset WAL paired with checkpoint-restored main bytes during native
       } else if (reset && !restored && target.endsWith("-wal")) {
         restored = true;
         const copiedWal = fs.readFileSync(target);
-        // Restore both pages in one commit: A/C must never be a committed state.
         writer.exec(`
             BEGIN IMMEDIATE;
             UPDATE left_value SET value = 'A';
@@ -738,7 +733,7 @@ it.each(["source replacement", "cancel", "io-error"])(
       await expect(result).rejects.toBe(error);
     } else {
       await expect(result).rejects.toThrow(
-        failure === "io-error" ? /EIO/u : "SQLite source changed while copying",
+        failure === "io-error" ? /EIO/u : "reason=source-identity-changed",
       );
     }
     expect(copies).toBe(failure === "source replacement" ? MAX_SNAPSHOT_ATTEMPTS : 1);
@@ -752,6 +747,9 @@ it.each(["overwrite", "transient missing pathname"] as const)(
     const bytes = patternedBytes(change === "overwrite" ? MIB : 4099);
     const fixture = createFixture(bytes);
     if (change === "overwrite") {
+      const directory = createSqliteSnapshotStagingDirectorySync(fixture.stagingRoot);
+      fixture.prepare = () =>
+        prepareSqliteReadOnlyLocationSyncInProcess(fixture.sourcePath, { directory });
       const after = Buffer.from(bytes);
       after.writeUInt8(after.readUInt8(after.length - 1) ^ 0xff, after.length - 1);
       const injected = afterFirstCopy(() => fs.writeFileSync(fixture.sourcePath, after));
@@ -795,7 +793,6 @@ it.runIf(process.platform !== "win32")(
     interceptSourceReads(fixture.sourcePath, (descriptor, buffer, options) => {
       const bytesRead = read(descriptor, buffer, options);
       const requested = options.length ?? buffer.byteLength - (options.offset ?? 0);
-      // A later header probe cannot substitute for the complete second pass.
       if (firstCopied() && !replaced && bytesRead > 0 && requested > 20) {
         replaced = true;
         fs.renameSync(fixture.sourcePath, displacedPath);
@@ -838,7 +835,6 @@ it("releases pinned source handles when closing the private comparison handle fa
     if (privateRead && !injected) {
       sourcesAtFailure = [...owned].filter(([, owner]) => owner.source).map(([fd]) => fd);
       injected = true;
-      // A native close can release its descriptor before reporting an I/O error.
       close(descriptor);
       owned.delete(descriptor);
       throw closeError;
@@ -972,8 +968,6 @@ it("copies the admitted source and rejects an identical successor at every obser
     let sourceOpens = 0;
     let replacementDescriptor: number | undefined;
     let injected = false;
-    // Keep the successor installed for the real descriptor's entire lifetime;
-    // the original pathname identity is restored before overall acceptance.
     const opening = vi.spyOn(fs, "openSync").mockImplementation((pathname, flags, mode) => {
       if (String(pathname) === canonicalSource && ++sourceOpens === targetOpen) {
         fs.renameSync(source, archived);

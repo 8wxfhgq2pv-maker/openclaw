@@ -20,6 +20,7 @@ const ensureAuthProfileStore = vi.hoisted(() =>
   vi.fn(() => ({ version: 1 as const, profiles: {} })),
 );
 const detectAvailableSetupProviderIds = vi.hoisted(() => vi.fn());
+const canOfferGatewayService = vi.hoisted(() => vi.fn<() => Promise<boolean>>());
 
 vi.mock("../../packages/terminal-core/src/restore.js", () => ({ restoreTerminalState }));
 
@@ -28,6 +29,10 @@ vi.mock("./auth-choice-prompt.js", () => ({
 }));
 
 vi.mock("../agents/auth-profiles.runtime.js", () => ({ ensureAuthProfileStore }));
+vi.mock("../wizard/setup.gateway-service-offer.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../wizard/setup.gateway-service-offer.js")>()),
+  canOfferGatewayServiceForOnboarding: canOfferGatewayService,
+}));
 vi.mock("../plugins/provider-setup-availability.js", () => ({
   detectAvailableSetupProviderIds,
 }));
@@ -221,6 +226,14 @@ function pendingLocalSetup(params: {
   return pending;
 }
 
+/** Accepts only the guided background-service question; other confirmations stay declined. */
+function acceptGatewayService() {
+  return vi.fn(
+    async ({ message }: Parameters<WizardPrompter["confirm"]>[0]) =>
+      message === "Keep OpenClaw running in the background?",
+  );
+}
+
 function setupDeps(params: {
   prompter: WizardPrompter;
   detect?: GuidedOnboardingDeps["detect"];
@@ -249,6 +262,9 @@ function setupDeps(params: {
     ),
     runForegroundGateway: vi.fn(async () => undefined),
     listManualOptions: vi.fn(async () => ({
+      candidates: [],
+      unavailableCandidates: [],
+      recommendedInstalls: [],
       manualProviders: [],
       authOptions: [],
       workspace: "/tmp/openclaw-workspace",
@@ -301,6 +317,7 @@ export function setupGuidedCustodianTestSuite() {
       .mockReset()
       .mockImplementation(async (effect) => await effect(localOnboarding.persisted.config ?? {}));
     restoreTerminalState.mockClear();
+    canOfferGatewayService.mockReset().mockResolvedValue(true);
     promptAuthChoiceGrouped
       .mockReset()
       .mockImplementation(
@@ -331,7 +348,9 @@ export function setupGuidedCustodianTestSuite() {
   });
 
   return {
+    acceptGatewayService,
     candidate,
+    canOfferGatewayService,
     detection,
     existingModelCandidate,
     ensureAuthProfileStore,

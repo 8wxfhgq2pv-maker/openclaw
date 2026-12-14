@@ -10,7 +10,6 @@ import { awaitGateBeforeSettlement, createDeferred, withinTest } from "../helper
 import { runNodeScript } from "../helpers/run-node-script.js";
 import { prepareCopiedSourceModules } from "./copied-source-modules.test-support.js";
 import { formatShimResult } from "./direct-run-entrypoints.test-support.js";
-import { copyOxlintConfigFixture } from "./test-helpers.js";
 
 const fixture = createFixtureLifetime();
 afterEach(() => fixture.cleanup());
@@ -34,16 +33,16 @@ async function prepareScripts() {
   const sourceEntries = [...entries, "run-oxlint.mts", "generate-kysely-types.mts", "tsx.mjs"].map(
     (entry) => `scripts/${entry}`,
   );
-  // Keep the native wrappers, but let the shared compiler own their static dependency graph.
   for (const file of collectRuntimeImportClosure(process.cwd(), sourceEntries)) {
     writeAt(root, file, fs.readFileSync(path.resolve(file)));
   }
-  for (const name of ["p-map", "@openclaw/fs-safe", "json5"]) {
+  const dependencies = { "p-map": "*", "@openclaw/fs-safe": "*", json5: "*" };
+  for (const name of Object.keys(dependencies)) {
     const target = path.join(root, "node_modules", name);
     fs.mkdirSync(path.dirname(target), { recursive: true });
     fs.symlinkSync(path.resolve("node_modules", name), target, "junction");
   }
-  writeAt(root, "package.json", '{"type":"module"}');
+  writeAt(root, "package.json", JSON.stringify({ type: "module", dependencies }));
   writeAt(root, "pnpm-workspace.yaml", "packages: []\n");
   writeAt(
     root,
@@ -60,10 +59,16 @@ async function prepareScripts() {
     "scripts/check-control-ui-controllers.mts",
     "export function main() { return Number(process.env.FIXTURE_CONTROLLER_GUARD_EXIT || 0); }\n",
   );
+  writeAt(
+    root,
+    "scripts/check-control-ui-setting-ids.mts",
+    "export function main() { return 0; }\n",
+  );
   const compiled = ["run-lint", "run-oxlint", "run-oxlint-shards"];
   await prepareCopiedSourceModules(
     root,
     compiled.map((name) => `scripts/${name}.mts`),
+    { externalModules: { json5: new URL(import.meta.resolve("json5")) } },
   );
   for (const name of compiled) {
     fs.copyFileSync(
@@ -98,7 +103,7 @@ import fs from "node:fs";
 import { waitForFile } from ${JSON.stringify(pathToFileURL(waitForFile).href)};
 const step = ${JSON.stringify(step)};
 const mode = ${JSON.stringify(step === phase ? mode : "success")};
-const shard = process.argv.includes("scripts") ? "scripts" : process.argv.includes("src") ? "core" : "extensions";
+const shard = process.argv.includes("config/oxlint/resource-safety.json") ? "scripts:resource-safety" : process.argv.includes("scripts") ? "scripts" : process.argv.includes("src") ? "core" : "extensions";
 const name = step === "oxlint" ? shard : step;
 const lock = ".artifacts/dist-artifacts.lock";
 fs.appendFileSync("steps.jsonl", JSON.stringify({ step, shard, args: process.argv.slice(2), pid: process.pid, owned: fs.existsSync(lock + "/owner.json"), claims: fs.existsSync(lock) ? fs.readdirSync(lock).filter(name => name.startsWith("child-")) : [] }) + "\\n");
@@ -164,6 +169,8 @@ process.stderr.write = (chunk, ...args) => {
   );
   const env: NodeJS.ProcessEnv = {
     ...process.env,
+    CI: "false",
+    OPENCLAW_LINT_TOOL: "oxlint",
     FIXTURE_CONTROLLER_GUARD_EXIT: phase === "controllers" && mode === "nonzero" ? "7" : "0",
     OPENCLAW_OXLINT_SHARDS_SERIAL: "1",
   };
@@ -262,14 +269,11 @@ async function runLintFixture(
           if (forwarded) {
             const ready = createDeferred();
             const line = JSON.stringify({ step: phase, shard: "extensions" }) + "\n";
-            // Wait-mode tools emit their one stdout row only after installing
-            // signal handlers. The managed command joins this same output pipe.
             child.stdout?.on("data", () => {
               if (readOutput().stdout.includes(line)) {
                 ready.resolve();
               }
             });
-            // The lifetime schedules this after command is initialized and joins it during cleanup.
             readiness = fixture.run(async () => {
               const file = path.join(root, phase === "oxlint" ? "extensions.pid" : `${phase}.pid`);
               await withinTest(
@@ -311,7 +315,6 @@ async function runLintFixture(
   expect(fs.existsSync(path.join(root, ".artifacts/dist-artifacts.lock/owner.json")), details).toBe(
     mode === "unjoined",
   );
-  // Every stdout line remains machine-readable, including parallel sibling output.
   expect(
     result.stdout
       .trim()
@@ -341,21 +344,28 @@ describe.skipIf(process.platform === "win32")("lint failure reporting boundary",
         fs.rmSync(bin, { force: true });
         fs.symlinkSync(path.resolve("node_modules/.bin", name), bin);
       }
-      copyOxlintConfigFixture(root);
+      writeAt(
+        root,
+        ".oxlintrc.json",
+        JSON.stringify({
+          categories: { correctness: "off" },
+          rules: { "max-statements": ["error", 1], "no-var": "error" },
+        }),
+      );
       fs.mkdirSync(path.join(root, "extensions/sample"), { recursive: true });
       fs.writeFileSync(
         path.join(root, "extensions/tsconfig.json"),
         JSON.stringify({ compilerOptions: { strict: true }, include: ["**/*.ts"] }),
       );
-      const source = path.join(root, "extensions/sample/oversized.ts");
-      const warningSource = `export const values = [\n${"  0,\n".repeat(700)}];\n`;
+      const source = path.join(root, "extensions/sample/example.ts");
+      const warningSource = "export function f() { const value = 1; return value; }\n";
       const args = ["--tsconfig", "extensions/tsconfig.json", "extensions"];
       for (const hasError of [false, true]) {
         fs.writeFileSync(source, warningSource + (hasError ? "export var legacy = 1;\n" : ""));
         const result = await fixture.track(
           runNodeScript(
             [path.join(root, "scripts/run-oxlint.mjs"), ...args, "--threads=1"],
-            { ...env, CI: "true", GITHUB_ACTIONS: "true" },
+            { ...env, GITHUB_ACTIONS: "true" },
             10_000,
             { cwd: root, signal, requireProcessTreeExit: true },
           ),
@@ -363,7 +373,7 @@ describe.skipIf(process.platform === "win32")("lint failure reporting boundary",
         const details = formatShimResult(result);
         expect(result.error, details).toBeUndefined();
         expect(result.status, details).toBe(hasError ? 1 : 0);
-        expect(result.stdout, details).toContain("eslint(max-lines)");
+        expect(result.stdout, details).toContain("eslint(max-statements)");
         expect(result.stdout, details).toContain("warning");
         expect(result.stdout, details).toContain(hasError ? "1 error" : "0 errors");
         expect(result.stdout, details).toContain("1 warning");
@@ -461,7 +471,7 @@ describe.skipIf(process.platform === "win32")("lint failure reporting boundary",
             .filter((step) => step.step === "oxlint")
             .map((step) => step.shard)
             .toSorted(),
-        ).toEqual(["core", "extensions", "scripts"]);
+        ).toEqual(["core", "extensions", "scripts", "scripts:resource-safety"]);
       }
     }),
   );

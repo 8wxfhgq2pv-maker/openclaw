@@ -101,7 +101,6 @@ export function createToolAndSystemRecorders(runtime: DiagnosticsRecorderRuntime
       if (!metadata.trusted && !isInternalDiagnosticEventMetadata(metadata)) {
         return;
       }
-      // Process-wide windows must not inherit the reader's trace through an external SDK.
       runtime.gatewayEventLoopDelayMaxHistogram.record(evt.delayMaxMs, undefined, ROOT_CONTEXT);
       runtime.gatewayEventLoopObservedCounter.add(evt.intervalMs, undefined, ROOT_CONTEXT);
     },
@@ -122,7 +121,10 @@ export function createToolAndSystemRecorders(runtime: DiagnosticsRecorderRuntime
       if (!runtime.tracesEnabled) {
         return;
       }
-      const spanAttrs: Record<string, string | number | boolean> = { ...attrs };
+      const spanAttrs: Record<string, string | number | boolean> = {
+        ...attrs,
+        ...(evt.skillFingerprint ? { "openclaw.skill.fingerprint": evt.skillFingerprint } : {}),
+      };
       runtime.addRunAttrs(spanAttrs, evt);
       const span = runtime.spanWithDuration("openclaw.skill.used", spanAttrs, 0, {
         parentContext: runtime.activeTrustedParentContext(evt, metadata),
@@ -142,6 +144,7 @@ export function createToolAndSystemRecorders(runtime: DiagnosticsRecorderRuntime
         ...toolExecutionBaseAttrs(evt),
         ...runtime.paramsSummaryAttrs(evt.paramsSummary),
       };
+      runtime.addRunAttrs(spanAttrs, evt);
       assignOtelToolIdentityAttributes(spanAttrs, evt);
       runtime.trackInternalOrTrustedSpan(
         evt,
@@ -219,11 +222,6 @@ export function createToolAndSystemRecorders(runtime: DiagnosticsRecorderRuntime
         spanAttrs["openclaw.exec.timed_out"] = evt.timedOut;
       }
 
-      // Exec events carry the innermost ambient scope rather than a child context, so
-      // the parent is looked up by the event's own span id first. For the openclaw
-      // harness that scope is the harness run (no run scope is opened -
-      // shouldEmitAgentRunDiagnostics is false there), so the parent is
-      // openclaw.harness.run; other harnesses open a run scope and parent to openclaw.run.
       const span = runtime.spanWithDuration("openclaw.exec", spanAttrs, evt.durationMs, {
         parentContext: runtime.exportedInternalOrTrustedContext(evt, metadata),
         endTimeMs: evt.ts,

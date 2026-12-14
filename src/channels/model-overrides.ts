@@ -48,7 +48,7 @@ function resolveProviderEntry(
   return (
     modelByChannel?.[normalized] ??
     modelByChannel?.[
-      Object.keys(modelByChannel ?? {}).find((key) => {
+      Object.keys(modelByChannel).find((key) => {
         const normalizedKey = normalizeMessageChannel(key) ?? "";
         return normalizedKey === normalized;
       }) ?? ""
@@ -71,7 +71,6 @@ function buildChannelCandidates(
       parentConversationId: rawParentConversation?.rawId,
     }) ?? [];
   const sessionConversation = resolveSessionConversationRef(params.parentSessionKey, {
-    // Bundled parsing is only a fallback when the loaded plugin did not provide candidates.
     bundledFallback: parentOverrideFallbacks.length === 0,
   });
   const groupConversationKind =

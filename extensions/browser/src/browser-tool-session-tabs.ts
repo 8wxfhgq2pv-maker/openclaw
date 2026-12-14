@@ -13,12 +13,7 @@ type SessionTabRegistry = Pick<
   "trackSessionBrowserTab" | "touchSessionBrowserTab" | "untrackSessionBrowserTab"
 >;
 
-function readOpenedTab(result: unknown): {
-  targetId?: string;
-  aliases: string[];
-  profile?: string;
-  ownership?: BrowserTabOwnership;
-} {
+function readOpenedTab(result: unknown) {
   const opened = asNullableRecord(result);
   if (!opened) {
     return { aliases: [] };
@@ -35,8 +30,6 @@ function readOpenedTab(result: unknown): {
     opened.ownership && typeof opened.ownership === "object"
       ? (opened.ownership as BrowserTabOwnership)
       : undefined;
-  // Older browser hosts do not return resolvedProfile. Their durable fingerprint
-  // cannot prove which configured profile owns the tab, so keep that tab volatile.
   const ownership = rawOwnership?.status === "durable" && !profile ? undefined : rawOwnership;
   return { targetId, aliases: [...new Set(aliases)], profile, ownership };
 }
@@ -107,8 +100,6 @@ export function createBrowserToolSessionTabs(params: {
           ...(fallbackProfile && opened.profile && opened.profile !== fallbackProfile
             ? { profileAliases: [fallbackProfile] }
             : {}),
-          // Sandbox/browser-bridge tabs belong to a different browser process.
-          // Keep them process-local even if that server returned durable metadata.
           ownership:
             route.kind === "browser-control" && route.baseUrl ? undefined : opened.ownership,
           aliases: opened.aliases,

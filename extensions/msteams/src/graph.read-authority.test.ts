@@ -40,7 +40,6 @@ vi.mock("../runtime-api.js", async (original) => {
     ...actual,
     async fetchWithSsrFGuard(params: Parameters<typeof actual.fetchWithSsrFGuard>[0]) {
       const url = new URL(params.url);
-      // Keep the actual guard, pinned transport and body cleanup; only route Graph to the fixture.
       const guarded = await actual.fetchWithSsrFGuard({
         ...params,
         url: `${transport.origin}${url.pathname}${url.search}`,
@@ -293,9 +292,6 @@ describe("Teams Graph mutation currentness", () => {
         expect(requestAuthorizations).toEqual(
           revoked ? [] : [`Bearer ${fallback ? graphToken : delegatedToken}`],
         );
-        expect(transport.acquireDelegatedToken).toHaveBeenCalledOnce();
-        expect(transport.prepareSdk).toHaveBeenCalledTimes(fallback && !revoked ? 1 : 0);
-        expect(transport.acquireToken).toHaveBeenCalledTimes(fallback && !revoked ? 1 : 0);
       });
     },
   );

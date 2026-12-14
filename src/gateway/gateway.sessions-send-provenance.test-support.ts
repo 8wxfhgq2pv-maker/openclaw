@@ -1,4 +1,3 @@
-/** Isolated Gateway and scripted provider for requester admission boundary proof. */
 import { randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import { createServer } from "node:http";
@@ -23,6 +22,7 @@ import {
 } from "../config/config.js";
 import { resetConfigOverrides } from "../config/runtime-overrides.js";
 import { clearSessionStoreCacheForTest } from "../config/sessions/store-writer-state.js";
+import type { QueueConfig } from "../config/types.messages.js";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
 import { resetAgentEventsForTest } from "../infra/agent-events.js";
 import { waitForGatewayActiveWork } from "../infra/gateway-active-work.js";
@@ -104,7 +104,6 @@ export async function observeProofSteeringAdmission(prompt: string) {
     .mockImplementation(async (...args) => {
       const attempt = await begin(...args);
       if (args[1].includes(prompt)) {
-        // Queue acceptance precedes transcript commitment while the incumbent is held.
         void attempt.acceptance.then((accepted) => {
           if (accepted) {
             admitted.resolve();
@@ -137,6 +136,7 @@ export type Scenario = {
   targetKey: string;
   sourceRequests: ModelRequest[];
   targetRequests: ModelRequest[];
+  targetProbe?: { name: string; args: unknown };
   incumbentPrompt: string;
   incumbentRequests: ModelRequest[];
   incumbentStarted: Deferred;
@@ -257,7 +257,6 @@ async function startProviderAndSink() {
         throw new Error(`Unexpected proof request ${request.method} ${request.url}`);
       }
       const prompt = lastUserText(body);
-      // These detached protocol steps are outside the effect being tested.
       const instructions =
         JSON.stringify(body.instructions ?? "") +
         JSON.stringify(
@@ -298,62 +297,49 @@ async function startProviderAndSink() {
       if (!scenario) {
         throw new Error(`Unexpected proof prompt ${prompt.slice(0, 300)}`);
       }
-      if (prompt.includes(scenario.targetPrompt)) {
-        scenario.targetRequests.push(modelRequest);
-        if (scenario.targetRequests.length === 1) {
-          scenario.targetStarted.resolve();
-          await scenario.releaseTarget.promise;
-          // Even a forbidden call is requested, so empty delivery proves enforcement,
-          // rather than relying on the scripted provider to obey tool discovery.
-          sendMessage(scenario.recipient, scenario.marker, true);
-        } else if (scenario.spec.bootstrap && scenario.targetRequests.length === 2) {
-          sendMessage(`${scenario.recipient}-incumbent`, `${scenario.marker}_INCUMBENT_2`);
-        } else {
-          respond(response, undefined, `TARGET_COMPLETE_${scenario.spec.id}`);
+      const phase = (["target", "bootstrap", "incumbent", "source"] as const).find((candidate) =>
+        prompt.includes(scenario[`${candidate}Prompt`]),
+      )!;
+      const count =
+        phase === "bootstrap"
+          ? ++scenario.bootstrapRequestCount
+          : scenario[`${phase}Requests`].push(modelRequest);
+      if (phase === "target" && count === 1) {
+        scenario.targetStarted.resolve();
+        await scenario.releaseTarget.promise;
+        if (scenario.targetProbe) {
+          sendTool(scenario.targetProbe.name, scenario.targetProbe.args);
+          return;
         }
+      }
+      if (phase === "target" && count === (scenario.targetProbe ? 2 : 1)) {
+        sendMessage(scenario.recipient, scenario.marker, true);
         return;
       }
-      if (prompt.includes(scenario.bootstrapPrompt)) {
-        scenario.bootstrapRequestCount++;
-        if (scenario.bootstrapRequestCount === 1) {
-          sendTool("sessions_send", {
-            sessionKey: scenario.targetKey,
-            mode: "followup",
-            message: scenario.incumbentPrompt,
-            timeoutSeconds: 0,
-          });
-        } else {
-          scenario.bootstrapAccepted = toolResult(body);
-          respond(response, undefined, `BOOTSTRAP_COMPLETE_${scenario.spec.id}`);
-        }
+      if (phase === "incumbent" && count <= 2) {
+        sendMessage(`${scenario.recipient}-incumbent`, `${scenario.marker}_INCUMBENT_${count}`);
         return;
       }
-      if (prompt.includes(scenario.incumbentPrompt)) {
-        scenario.incumbentRequests.push(modelRequest);
-        if (scenario.incumbentRequests.length <= 2) {
-          sendMessage(
-            `${scenario.recipient}-incumbent`,
-            `${scenario.marker}_INCUMBENT_${scenario.incumbentRequests.length}`,
-          );
-        } else {
-          respond(response, undefined, `INCUMBENT_COMPLETE_${scenario.spec.id}`);
-        }
-        return;
-      }
-      scenario.sourceRequests.push(modelRequest);
-      if (scenario.sourceRequests.length === 1) {
+      if ((phase === "source" || phase === "bootstrap") && count === 1) {
+        const bootstrap = phase === "bootstrap";
         sendTool("sessions_send", {
-          ...(scenario.spec.id === "delegate"
+          ...(!bootstrap && scenario.spec.id === "delegate"
             ? { agentId: "deployment" }
             : { sessionKey: scenario.targetKey }),
-          ...(scenario.spec.busy ? { mode: scenario.spec.mode ?? "followup" } : {}),
-          message: scenario.targetPrompt,
+          ...(bootstrap || scenario.spec.busy
+            ? { mode: bootstrap ? "followup" : (scenario.spec.mode ?? "followup") }
+            : {}),
+          message: bootstrap ? scenario.incumbentPrompt : scenario.targetPrompt,
           timeoutSeconds: 0,
         });
-      } else {
-        scenario.accepted = toolResult(body);
-        respond(response, undefined, `SOURCE_COMPLETE_${scenario.spec.id}`);
+        return;
       }
+      if (phase === "bootstrap") {
+        scenario.bootstrapAccepted = toolResult(body);
+      } else if (phase === "source") {
+        scenario.accepted = toolResult(body);
+      }
+      respond(response, undefined, `${phase.toUpperCase()}_COMPLETE_${scenario.spec.id}`);
     })().catch((error: unknown) => {
       const message = error instanceof Error ? error.message : String(error);
       providerErrors.push(message);
@@ -503,7 +489,6 @@ beforeAll(async () => {
   }
 }, 90_000);
 
-// Prepare the single test lifetime against this fixture's live Gateway registry.
 beforeEach(async () => {
   const { refreshPreparedModelRuntimeSnapshots } =
     await import("../agents/prepared-model-runtime.js");
@@ -557,7 +542,6 @@ export function runProofIngress(params: {
   to: string;
   groupId?: string;
 }) {
-  // Identity comes from the trusted host/channel boundary, never model text.
   return withProofRequestScope(() =>
     agentCommandFromIngress({
       abortSignal: params.abortSignal,
@@ -634,10 +618,20 @@ export async function updateSenderPolicies(policies: Record<string, { deny: stri
   );
 }
 
-export function configureProofCollaboration(allow: boolean | undefined, bobDenied = false) {
+export function configureProofCollaboration(
+  queue:
+    | Pick<QueueConfig, "allowCollaborativeSteering" | "collaborativeSteeringFallback">
+    | undefined,
+  bobDenied = false,
+) {
   return patchProofConfig(
     {
-      messages: { queue: { allowCollaborativeSteering: allow ?? null } },
+      messages: {
+        queue: {
+          allowCollaborativeSteering: queue?.allowCollaborativeSteering ?? null,
+          collaborativeSteeringFallback: queue?.collaborativeSteeringFallback ?? null,
+        },
+      },
       tools: {
         toolsBySender: {
           "id:alice": { deny: null },
@@ -647,6 +641,7 @@ export function configureProofCollaboration(allow: boolean | undefined, bobDenie
     },
     [
       "messages.queue.allowCollaborativeSteering",
+      "messages.queue.collaborativeSteeringFallback",
       "tools.toolsBySender.id:alice.deny",
       ...(!bobDenied ? ["tools.toolsBySender.id:bob.deny"] : []),
     ],

@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import type { MessageActionResult } from "../infra/outbound/message-action-contracts.js";
+import { expectText } from "../test-utils/text-assertions.js";
 import { formatMessageCliText } from "./message-format.js";
 
 const getChannelPluginMock = vi.hoisted(() =>
@@ -73,15 +74,6 @@ function msg(id: string, ts: string, authorTag: string, content: string) {
 
 function render(result: MessageActionResult, options?: Parameters<typeof formatMessageCliText>[1]) {
   return formatMessageCliText(result, options).join("\n");
-}
-
-function expectText(output: string, included: string[], excluded: string[] = []) {
-  for (const text of included) {
-    expect(output).toContain(text);
-  }
-  for (const text of excluded) {
-    expect(output).not.toContain(text);
-  }
 }
 
 describe("formatMessageCliText displayLimit", () => {
@@ -406,8 +398,6 @@ it("reports aggregate failure while preserving every target row", () => {
 });
 
 describe("formatMessageCliText delivery and action terminal safety", () => {
-  // Channel APIs author these strings: a hostile or compromised server must not
-  // be able to move the operator's cursor, clear the screen, or recolor output.
   const hostile = "\u001b[2J\u001b[31mPWNED";
 
   it("strips control sequences from a failed send error and its message id", () => {

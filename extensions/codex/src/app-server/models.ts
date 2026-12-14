@@ -1,3 +1,4 @@
+import { createLazyRuntimeModule } from "openclaw/plugin-sdk/lazy-runtime";
 import { floorPositiveFiniteNumber } from "openclaw/plugin-sdk/number-runtime";
 import {
   normalizeOptionalString,
@@ -10,8 +11,13 @@ import { assertCodexModelListResponse } from "./protocol-validators.js";
 import type { CodexModel } from "./protocol.js";
 import type { CodexAppServerScopedRequest } from "./request.js";
 
-// Allow Codex's five-second remote catalog refresh to finish or fall back,
-// with headroom for client acquisition, response transit, and account/read.
+const loadSharedClient = createLazyRuntimeModule(() => import("./shared-client.js"));
+const loadRequest = createLazyRuntimeModule(() => import("./request.js"));
+
+type CyberAccessProgram = NonNullable<
+  import("openclaw/plugin-sdk/provider-catalog-shared").ProviderCatalogOutcome["modelAccessPrograms"]
+>[number]["cyber"][number];
+
 export const DEFAULT_MODEL_DISCOVERY_TIMEOUT_MS = 10_000;
 
 export type CodexAppServerModel = {
@@ -24,6 +30,7 @@ export type CodexAppServerModel = {
   inputModalities: string[];
   supportedReasoningEfforts: string[];
   serviceTiers?: string[];
+  availableAccessPrograms?: { cyber: CyberAccessProgram[] };
   defaultReasoningEffort?: string;
   multiAgentVersion?: "disabled" | "v1" | "v2" | null;
 };
@@ -35,7 +42,6 @@ export type CodexAppServerModelListResult = {
 };
 
 type CodexAppServerListModelsOptions = {
-  /** Caller-owned request scope for related catalog/account reads. */
   request?: CodexAppServerScopedRequest;
   limit?: number;
   cursor?: string;
@@ -87,10 +93,8 @@ async function withCodexAppServerModelRequest<T>(
   }
   const timeoutMs = options.timeoutMs ?? DEFAULT_MODEL_DISCOVERY_TIMEOUT_MS;
   const { getLeasedSharedCodexAppServerClient, releaseLeasedSharedCodexAppServerClient } =
-    await import("./shared-client.js");
-  const { requestCodexAppServerClientJson } = await import("./request.js");
-  // Standalone listing retains the initialize diagnostic and per-page budget;
-  // catalog/account callers supply their shared operation scope above.
+    await loadSharedClient();
+  const { requestCodexAppServerClientJson } = await loadRequest();
   const client = await getLeasedSharedCodexAppServerClient({
     startOptions: options.startOptions,
     timeoutMs,
@@ -147,11 +151,24 @@ function readCodexModel(value: CodexModel): CodexAppServerModel {
     ...(displayName ? { displayName } : {}),
     ...(description ? { description } : {}),
     hidden: value.hidden,
+    ...(value.availableAccessPrograms
+      ? {
+          availableAccessPrograms: {
+            cyber: value.availableAccessPrograms.cyber.map((program) =>
+              program === "daybreakBlue"
+                ? "daybreak_blue"
+                : program === "daybreakRed"
+                  ? "daybreak_red"
+                  : "standard",
+            ),
+          },
+        }
+      : {}),
     isDefault: value.isDefault,
     inputModalities: value.inputModalities ?? ["text", "image"],
-    serviceTiers: normalizeUniqueTrimmedStringList(
-      (value.serviceTiers ?? []).map((tier) => tier.id),
-    ),
+    ...(value.serviceTiers && {
+      serviceTiers: normalizeUniqueTrimmedStringList(value.serviceTiers.map((tier) => tier.id)),
+    }),
     supportedReasoningEfforts: normalizeUniqueTrimmedStringList(
       value.supportedReasoningEfforts.map((entry) => entry.reasoningEffort),
     ),

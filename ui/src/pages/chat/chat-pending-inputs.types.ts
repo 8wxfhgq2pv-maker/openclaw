@@ -1,6 +1,10 @@
 import type { ChatPendingInputsPage } from "../../../../packages/gateway-protocol/src/schema/logs-chat.js";
 import type { GatewayBrowserClient } from "../../api/gateway.ts";
 
+export type ChatPendingInputAction =
+  | { kind: "steer"; runId: string }
+  | { kind: "dismiss" | "copy" | "steer-queued"; inputId: string };
+
 export type PendingInputRequest = {
   before?: number;
   kind: "navigation" | "refresh" | "discovery";
@@ -13,7 +17,7 @@ export type ChatPendingInputView = {
   sessionId: string | null;
   agentId: string | undefined;
   page: ChatPendingInputsPage;
-  /** Live custody receipts keep the queue independent of retained-input pagination. */
+  ownOnly?: true;
   queuedInputs: ChatPendingInputsPage["items"];
   receiptRunIds: string[];
   queuedCount: number;
@@ -22,4 +26,7 @@ export type ChatPendingInputView = {
   readonly loading: boolean;
   error?: string;
   request?: PendingInputRequest;
+  cancelling?: Set<string>;
+  dismissing?: Map<string, object>;
+  dismissed?: ReadonlySet<string>;
 };

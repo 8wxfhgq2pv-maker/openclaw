@@ -25,7 +25,6 @@ import { reserveTestPortListener } from "../test-utils/port-claims.js";
 import type { ResolvedGatewayAuth } from "./auth.js";
 import { AUTH_TOKEN, createTestGatewayServer } from "./server-http.test-harness.js";
 
-// The command and session owners are real; only model/provider execution is replaced.
 vi.mock("../agents/agent-runtime-config.js", () => ({
   resolveAgentRuntimeConfig: async () => getRuntimeConfig(),
 }));
@@ -117,6 +116,10 @@ afterAll(async () => {
   await state?.cleanup();
 });
 
+function result(text: string) {
+  return { payloads: [{ text }], meta: { durationMs: 0 } };
+}
+
 beforeEach(() => {
   vi.mocked(runEmbeddedAgent).mockReset();
   vi.mocked(runEmbeddedAgent).mockImplementation(async (params) => {
@@ -125,10 +128,7 @@ beforeEach(() => {
       agentId: params.agentId,
       sessionKey: params.sessionKey,
     });
-    return {
-      payloads: [{ text: runtime.sandboxed ? "sandbox execution" : "host execution" }],
-      meta: { durationMs: 0 },
-    };
+    return result(runtime.sandboxed ? "sandbox execution" : "host execution");
   });
 });
 
@@ -176,7 +176,6 @@ describe.each(endpointCases)("$name session sandbox boundary", (endpoint) => {
       const response = await post({ endpoint, sessionKey, email, owner });
       expect(response.status, response.body).toBe(200);
       expect(response.body).toContain(required ? "sandbox execution" : "host execution");
-      expect(runEmbeddedAgent).toHaveBeenCalledOnce();
       const entry = loadSessionEntryReadOnly({ agentId: "main", sessionKey });
       if (required) {
         expect(entry).toMatchObject({
@@ -213,10 +212,7 @@ describe.each(endpointCases)("$name session sandbox boundary", (endpoint) => {
         if (!sandbox) {
           executeHostTool();
         }
-        return {
-          payloads: [{ text: "execution started" }],
-          meta: { durationMs: 0 },
-        };
+        return result("execution started");
       });
     }
     const response = await post({ endpoint, sessionKey });

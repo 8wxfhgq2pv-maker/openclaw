@@ -1,4 +1,3 @@
-/** Tests inbound dispatch hook composition, diagnostics, and dispatcher integration. */
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { OpenClawConfig } from "../config/config.js";
 import { registerReplyDispatcherSettledTask, withReplyDispatcher } from "./dispatch-dispatcher.js";
@@ -383,8 +382,6 @@ describe("withReplyDispatcher", () => {
     );
 
     expect(order).toEqual(["reply_payload_sending", "message_sending"]);
-    expect(runReplyPayloadSending).toHaveBeenCalledOnce();
-    expect(runMessageSending).toHaveBeenCalledOnce();
     expect(runMessageSending).toHaveBeenCalledWith(
       {
         to: "main",

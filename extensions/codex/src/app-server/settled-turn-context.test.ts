@@ -89,6 +89,19 @@ const settledItems = () => [
   { type: "function_call_output", call_id: "call-2", output: "sent" },
 ];
 
+it("captures a continuation against its persisted prompt from an earlier native turn", async () => {
+  const persistedPrompt = user("Send it.", "turn-1:prompt");
+  const settledMessages = [persistedPrompt, ...settledTurn().slice(1)];
+  const history = [user("Older context.", "older:prompt"), ...settledMessages];
+  const context = await captureContext(settledMessages, history, {
+    promptIdentity: "turn-1:prompt",
+  });
+  expect(context?.data).toEqual([userItem("Older context."), ...settledItems()]);
+  await expect(
+    captureContext(settledMessages, history.slice(2), { promptIdentity: "turn-1:prompt" }),
+  ).resolves.toBeUndefined();
+});
+
 beforeEach(() => {
   mocks.readHistory.mockReset();
 });
@@ -162,8 +175,6 @@ it("captures source selection and the exact settled branch", async () => {
 });
 
 it("captures a turn whose internal prompt was never mirrored, anchored at its first tool call", async () => {
-  // A stranded-reply retry suppresses its system prompt and carries no recorder, so the
-  // transcript holds no `turn-2:prompt` row; the turn's evidence starts at its tool call.
   const prior = [
     user("Send the update to Alice.", "turn-1:prompt"),
     message(

@@ -8,8 +8,6 @@ import { base64, decodeUtf8, fromBase64, fromBase64url, utf8 } from "./encoding.
 import { parseHandleEpoch } from "./identity.js";
 import type { SignedReceipt } from "./receipts.js";
 
-// Replay-store contract lives here (the leaf) so replay implementations can
-// depend on envelope types without creating an import cycle.
 export type ReplayClaim = "new" | "duplicate" | "mismatch" | "in_flight";
 
 export interface CompletedReplay {
@@ -19,7 +17,6 @@ export interface CompletedReplay {
 
 export interface ReplayStore {
   claim(peer: string, id: string, envelopeHash: string): Promise<ReplayClaim>;
-  /** Renews an in-flight claim while slow guard or review work is active. */
   refresh?(peer: string, id: string): Promise<void>;
   complete(peer: string, id: string, receipt: SignedReceipt, body?: MessageBody): Promise<void>;
   release(peer: string, id: string): Promise<void>;
@@ -60,52 +57,46 @@ export class ProtocolError extends Error {
   constructor(
     readonly code: ProtocolErrorCode,
     message: string = code,
+    name = "ProtocolError",
   ) {
     super(message);
-    this.name = "ProtocolError";
+    this.name = name;
   }
 }
 
 export class BadSignatureError extends ProtocolError {
   constructor(message?: string) {
-    super("bad_signature", message);
-    this.name = "BadSignatureError";
+    super("bad_signature", message, "BadSignatureError");
   }
 }
 export class NotPinnedError extends ProtocolError {
   constructor(message?: string) {
-    super("not_pinned", message);
-    this.name = "NotPinnedError";
+    super("not_pinned", message, "NotPinnedError");
   }
 }
 class WrongRecipientError extends ProtocolError {
   constructor(message?: string) {
-    super("wrong_recipient", message);
-    this.name = "WrongRecipientError";
+    super("wrong_recipient", message, "WrongRecipientError");
   }
 }
 export class ExpiredError extends ProtocolError {
   constructor(message?: string) {
-    super("expired", message);
-    this.name = "ExpiredError";
+    super("expired", message, "ExpiredError");
   }
 }
 export class ReplayedError extends ProtocolError {
   constructor(message?: string) {
-    super("replayed", message);
-    this.name = "ReplayedError";
+    super("replayed", message, "ReplayedError");
   }
 }
 export class TooLargeError extends ProtocolError {
   constructor(message?: string) {
-    super("too_large", message);
-    this.name = "TooLargeError";
+    super("too_large", message, "TooLargeError");
   }
 }
 export class MalformedError extends ProtocolError {
   constructor(message?: string) {
-    super("malformed", message);
-    this.name = "MalformedError";
+    super("malformed", message, "MalformedError");
   }
 }
 
@@ -189,9 +180,7 @@ export async function openClaimed(options: OpenOptions): Promise<ClaimedOpenResu
       canonicalBytes(unsigned),
       decodeKey(options.senderSigningPublicKey),
     );
-  } catch {
-    // Malformed signature/key material follows the same BadSignatureError path as a mismatch.
-  }
+  } catch {}
   if (!validSignature) {
     throw new BadSignatureError();
   }

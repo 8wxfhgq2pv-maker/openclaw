@@ -1,21 +1,16 @@
-// Downloads generated video assets under provider-owned transport policies.
 import { maxBytesForKind } from "@openclaw/media-core/constants";
 import { extensionForMime } from "@openclaw/media-core/mime";
 import { normalizeOptionalString } from "@openclaw/normalization-core/string-coerce";
-import {
-  assertOkOrThrowHttpError,
-  readProviderBinaryResponse,
-} from "../agents/provider-http-errors.js";
+import { readProviderBinaryResponse } from "../agents/provider-http-errors.js";
 import { readResponseWithLimit } from "../infra/http-body.js";
+import type { PinnedDispatcherPolicy } from "../infra/net/ssrf.js";
 import {
   createProviderOperationDeadline,
-  createProviderOperationTimeoutError,
   createProviderOperationTimeoutResolver,
-  fetchWithTimeoutGuarded,
+  fetchProviderDownload,
   type ProviderOperationDeadline,
   type ProviderOperationTimeoutMs,
 } from "../media-understanding/shared.js";
-import { executeProviderOperationWithRetry } from "../provider-runtime/operation-retry.js";
 import type { GeneratedVideoAsset } from "../video-generation/types.js";
 
 type GeneratedVideoResponseHandle = {
@@ -28,7 +23,6 @@ type GeneratedVideoResponseFactory = (params: {
   timeoutMs: () => number;
 }) => Promise<GeneratedVideoResponseHandle>;
 
-/** Read a generated video, optionally delivering its remote URL when it exceeds the byte cap. */
 export async function readGeneratedVideoAsset(
   response: Response,
   params: {
@@ -69,7 +63,6 @@ export async function readGeneratedVideoAsset(
   }
 }
 
-/** Download a generated video URL with size limits and inferred video metadata. */
 export async function downloadGeneratedVideoAsset(params: {
   url: string;
   timeoutMs: ProviderOperationTimeoutMs;
@@ -81,9 +74,9 @@ export async function downloadGeneratedVideoAsset(params: {
   index?: number;
   maxBytes?: number;
   validateBinaryResponse?: boolean;
-  /** Zero preserves deadline-only downloads without adding an idle timeout. */
   chunkTimeoutMs?: number;
   metadata?: Record<string, unknown>;
+  dispatcherPolicy?: PinnedDispatcherPolicy;
   fetchResponse?: GeneratedVideoResponseFactory;
 }): Promise<GeneratedVideoAsset> {
   const deadline = createProviderOperationDeadline({
@@ -96,29 +89,13 @@ export async function downloadGeneratedVideoAsset(params: {
   });
   const handle = params.fetchResponse
     ? await params.fetchResponse({ deadline, timeoutMs })
-    : await executeProviderOperationWithRetry({
+    : await fetchProviderDownload({
+        url: params.url,
+        timeoutMs,
+        fetchFn: params.fetchFn,
         provider: params.provider,
-        stage: "download",
-        operation: async () => {
-          // Keep result DNS checks strict while retaining environment-proxy transport.
-          const result = await fetchWithTimeoutGuarded(
-            params.url,
-            { method: "GET" },
-            timeoutMs(),
-            params.fetchFn,
-            { mode: "strict", dispatcherPolicy: { mode: "env-proxy" } },
-          );
-          try {
-            await assertOkOrThrowHttpError(result.response, params.requestFailedMessage, {
-              bodyTimeoutMs: timeoutMs,
-              onBodyTimeout: () => createProviderOperationTimeoutError(deadline),
-            });
-            return result;
-          } catch (error) {
-            await result.release();
-            throw error;
-          }
-        },
+        requestFailedMessage: params.requestFailedMessage,
+        dispatcherPolicy: params.dispatcherPolicy,
       });
   try {
     const asset = await readGeneratedVideoAsset(handle.response, {

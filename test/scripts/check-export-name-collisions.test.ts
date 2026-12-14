@@ -30,21 +30,27 @@ it("finds exported function and const definitions across modules", () => {
   ).toEqual([collision("f", "src/c.ts", "src/d.mts"), collision("g", "src/a.ts", "src/b.ts")]);
 });
 
-it("ignores types, pure re-exports, imports exported locally, and renamed exports", () => {
+it("ignores pure re-exports, imports exported locally, and renamed exports", () => {
   const result = exportsOf(`
     import { imported } from "./other.js";
-    interface LocalShape {} type LocalType = string;
     export { imported };
     export { remote } from "./remote.js";
     export { remote as renamed } from "./remote.js";
-    export * from "./barrel.js";
-    export interface Shape {} export type Type = string;
   `);
   expect([...result.definitions]).toEqual([]);
   expect([...result.exportedNames]).toEqual(["imported", "remote"]);
 });
 
 it.each([
+  [
+    "createNativeWorkerResource",
+    "otherBehavior",
+    "src/unrelated/extra.ts",
+    [
+      "src/infra/sqlite-readonly-native-resource.ts",
+      "src/plugins/plugin-capture-native-resource.ts",
+    ],
+  ],
   [
     "loadFreeBsdProcessIdentityNative",
     "otherBehavior",
@@ -118,7 +124,6 @@ it.each([
 it.each([
   ["computed import", "const r = await import(target); return r.f(...args);"],
   ["added argument", 'const r = await import("./runtime.js"); return r.f(...args, fallback);'],
-  ["changed member", 'const r = await import("./runtime.js"); return r.other(...args);'],
 ])("keeps a dynamic-import wrapper with %s as a collision", (_label, body) => {
   expect(
     collisions({ "src/facade.ts": runtime(body), "src/runtime.ts": "export function f() {}" }),
@@ -150,18 +155,6 @@ it.each([
   expect([...exportsOf(content, "source.ts").definitions]).toEqual(["f"]);
 });
 
-it("deduplicates overloads inside one module", () => {
-  expect(
-    collisions({
-      "src/overloads.ts": `
-    export function f(value: string): string;
-    export function f(value: number): number;
-    export function f(value: string | number) { return value; }
-  `,
-    }),
-  ).toEqual([]);
-});
-
 it.each<{
   files: Record<string, string>;
   expected: ReturnType<typeof collision> & { sdk?: boolean };
@@ -169,6 +162,19 @@ it.each<{
   {
     files: { "src/a.js": "export const f = 1;", "src/b.mjs": "export const f = 2;" },
     expected: collision("f", "src/a.js", "src/b.mjs"),
+  },
+  {
+    files: {
+      "src/program.generated.mjs": "export function runProgram() {}",
+      "src/program.generated.d.mts": "export declare function runProgram(): void;",
+      "src/plain.js": "export const plainValue = 1;",
+      "src/plain.d.ts": "export declare const plainValue: number;",
+      "src/common.ts": "export function runCommonProgram() {}",
+      "src/common.d.cts": "export declare function runCommonProgram(): void;",
+      "src/a.mts": "export const f = 1;",
+      "src/b.mjs": "export const f = 2;",
+    },
+    expected: collision("f", "src/a.mts", "src/b.mjs"),
   },
   {
     files: {

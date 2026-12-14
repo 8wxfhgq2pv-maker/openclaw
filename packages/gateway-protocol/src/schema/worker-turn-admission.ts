@@ -9,7 +9,6 @@ import {
   LiveIntegerSchema,
   WorkerIdentifierSchema,
   checkWorkerProtocolJson,
-  workerRequestSchema,
   workerResponseSchema,
 } from "./worker-protocol-primitives.js";
 
@@ -27,14 +26,17 @@ const WorkerTurnAdmissionResultSchema = Type.Union([
   closedObject({
     outcome: Type.Literal("allow"),
     baseLeafId: Type.Union([WorkerIdentifierSchema, Type.Null()]),
+    replyExpectation: Type.Optional(
+      Type.Union([
+        Type.Literal("optional"),
+        Type.Literal("required"),
+        Type.Literal("result-required"),
+      ]),
+    ),
   }),
   closedObject({ outcome: Type.Literal("block") }),
 ]);
 
-export const WorkerTurnAdmissionRequestFrameSchema = workerRequestSchema(
-  WORKER_TURN_ADMISSION_METHOD,
-  WorkerTurnAdmissionParamsSchema,
-);
 export const WorkerTurnAdmissionResponseFrameSchema = workerResponseSchema(
   WorkerTurnAdmissionResultSchema,
 );

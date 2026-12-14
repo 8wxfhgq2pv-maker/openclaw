@@ -76,6 +76,7 @@ const submissionId = accepted.id;
 
 function notarizationFixture(extension = "zip", settings: Record<string, unknown> = {}) {
   const root = tempDirs.make("openclaw-notary-resume-");
+  fs.writeFileSync(path.join(root, "package.json"), '{"type":"module"}\n');
   const artifact = path.join(root, `OpenClaw.${extension}`);
   const submission = path.join(root, "submission.json");
   const result = path.join(root, "accepted.json");
@@ -87,7 +88,6 @@ function notarizationFixture(extension = "zip", settings: Record<string, unknown
   fs.writeFileSync(control, JSON.stringify(settings));
   const clock = path.join(root, "clock");
   fs.writeFileSync(clock, "0");
-  // PATH already isolates external tools; virtual time avoids real retry sleeps.
   for (const [name, body] of Object.entries({
     date: `echo $((1800000000 + $(cat '${clock}')))`,
     sleep: `echo $(($(cat '${clock}') + $1)) > '${clock}'`,
@@ -98,7 +98,7 @@ function notarizationFixture(extension = "zip", settings: Record<string, unknown
   fs.writeFileSync(
     path.join(bin, "xcrun"),
     `#!${process.execPath}
-const fs = require("node:fs");
+import fs from "node:fs";
 const args = process.argv.slice(2);
 const calls = ${JSON.stringify(calls)};
 const prior = fs.existsSync(calls) ? fs.readFileSync(calls, "utf8").trim().split("\\n").map(JSON.parse) : [];

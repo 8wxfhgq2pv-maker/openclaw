@@ -121,8 +121,6 @@ it.each([
       });
       expect(patch.mock.calls[0]?.[1]).not.toHaveProperty("expectedSessionId");
 
-      // The first receipt can trail row publication. A failed predecessor proves
-      // no identity; an acknowledged A also cannot authorize a later replacement B.
       rows.splice(0, rows.length, source === "preceding write" ? materialized : unrelated);
       await sessions.refresh({ agentId: "main", force: true });
       expect(selectedChatSessionRow(pane.state)).toMatchObject(rows[0]!);
@@ -282,7 +280,6 @@ it.each(["unbound", "materialized"] as const)(
         });
         managedRead = sessions.refreshList({ ...query, force: true });
         await managedRead;
-        // Projecting into one list must not retire another consumer's pending preview.
         expect(managedFrame).toMatchObject({
           thinkingLevel: "medium",
           preview: "medium",
@@ -301,6 +298,7 @@ it.each(["unbound", "materialized"] as const)(
       const controls = renderChatPaneComposerControls({
         state: pane.state,
         selectedSession: selectedChatSessionRow(pane.state),
+        cachedSessionStatePending: false,
         agentDefaultModel: undefined,
         modelAccess: access.model,
         effortAccess: access.effort,
@@ -361,8 +359,6 @@ it.each([
       kind: "direct",
       updatedAt: 1,
     };
-    // The Gateway acknowledges a physical row that is still outside the UI's
-    // observed roster. Neither history nor list reads invent its publication.
     const rows: GatewaySessionRow[] = initialState === "placeholder" ? [placeholder] : [];
     const firstReceipt = {
       ok: true,
@@ -371,16 +367,23 @@ it.each([
       entry: { sessionId: "unobserved-ack-session", updatedAt: 2, thinkingLevel: "high" },
     } satisfies SessionsPatchResult;
     const firstReply = createDeferred<SessionsPatchResult>();
-    const replies = Array.from({ length: 3 }, () => createDeferred<SessionsPatchResult>());
-    const dispatched = Array.from({ length: 3 }, () => createDeferred());
+    const replies = Array.from({ length: 4 }, () => createDeferred<SessionsPatchResult>());
+    const dispatched = Array.from({ length: 4 }, () => createDeferred());
     const requested = [
       { thinkingLevel: "low" },
       { fastMode: true },
       { contextWindow: "128k" },
+      { cyberAccessProgram: "daybreak_blue" },
     ] as const;
     const remainingPreviews = [
-      { fastMode: true, effectiveFastMode: true, contextWindow: "128k" },
-      { contextWindow: "128k" },
+      {
+        fastMode: true,
+        effectiveFastMode: true,
+        contextWindow: "128k",
+        cyberAccessProgram: "daybreak_blue",
+      },
+      { contextWindow: "128k", cyberAccessProgram: "daybreak_blue" },
+      { cyberAccessProgram: "daybreak_blue" },
       undefined,
     ];
     const patch = vi.fn<GatewayRequestHandler>((_method, raw): Promise<SessionsPatchResult> => {
@@ -415,11 +418,15 @@ it.each([
       queued.push(switchChatSetting(pane.state, { kind: "thinkingLevel", value: "low" }));
       queued.push(switchChatSetting(pane.state, { kind: "fastMode", value: "on" }));
       queued.push(switchChatSetting(pane.state, { kind: "contextWindow", value: "128k" }));
+      queued.push(
+        switchChatSetting(pane.state, { kind: "cyberAccessProgram", value: "daybreak_blue" }),
+      );
       const pendingPreview = {
         thinkingLevel: "low",
         fastMode: true,
         effectiveFastMode: true,
         contextWindow: "128k",
+        cyberAccessProgram: "daybreak_blue",
       };
       expect(sessions.settingsPreview(key, "main")).toEqual(pendingPreview);
       await withSessionMutationOperations(() => undefined);
@@ -461,13 +468,11 @@ it.each([
           });
         }
         await expect(operation).resolves.toBe(!rejected);
-        // Releasing one field must retain the independently queued fields.
         expect.soft(sessions.settingsPreview(key, "main")).toEqual(remainingPreviews[index]);
         expect(selectedChatSessionRow(pane.state)?.sessionId).toBeUndefined();
         if (outcome === "success") {
           expect(pane.state.chatError).toBeNull();
         } else {
-          // A later speed or context choice does not supersede the rejected reasoning choice.
           const failedIndex = outcome === "reasoning rejection" ? 0 : index;
           expect(pane.state.chatError).toContain(
             `Synthetic queued setting ${failedIndex} rejection`,
@@ -480,7 +485,7 @@ it.each([
         expect(pane.state.chatError).toContain(
           outcome === "reasoning rejection"
             ? "Synthetic queued setting 0 rejection"
-            : "Synthetic queued setting 2 rejection",
+            : "Synthetic queued setting 3 rejection",
         );
         expect(pane.state.lastError).toBe(pane.state.chatError);
       } else {

@@ -1,13 +1,11 @@
 import { randomUUID } from "node:crypto";
-import { once } from "node:events";
 import { createServer, type Socket } from "node:net";
-import { promisify } from "node:util";
 import { CopilotClient, RuntimeConnection } from "@github/copilot-sdk";
 import { createDeferred } from "openclaw/plugin-sdk/extension-shared";
+import { listenOnLoopback } from "../../test-support/hanging-loopback-server.js";
 
 type Request = { id: number; method: string; params: Record<string, unknown> };
 
-/** A loopback CLI protocol peer; the client, session, and tool dispatch are the real SDK. */
 export async function createCopilotFaultPeer() {
   const sent = createDeferred<void>();
   const detaching = createDeferred<void>();
@@ -78,7 +76,7 @@ export async function createCopilotFaultPeer() {
             send({
               id: request.id,
               error: {
-                code: -32603,
+                code: request.method === "session.sendAndWait" ? -32601 : -32603,
                 message: error instanceof Error ? error.message : String(error),
               },
             }),
@@ -86,13 +84,9 @@ export async function createCopilotFaultPeer() {
       }
     });
   });
-  await once(server.listen(0, "127.0.0.1"), "listening");
-  const address = server.address();
-  if (!address || typeof address === "string") {
-    throw new Error("Expected loopback TCP listener");
-  }
+  const port = await listenOnLoopback(server);
   const client = new CopilotClient({
-    connection: RuntimeConnection.forUri(`127.0.0.1:${address.port}`),
+    connection: RuntimeConnection.forUri(`127.0.0.1:${port}`),
   });
   return {
     client,
@@ -114,7 +108,7 @@ export async function createCopilotFaultPeer() {
       for (const connected of sockets) {
         connected.destroy();
       }
-      await promisify(server.close.bind(server))();
+      await server[Symbol.asyncDispose]();
     },
   };
 }

@@ -1,7 +1,15 @@
-// One real connected client; optional config reloads precede the idle window.
 import { spawn, type ChildProcess } from "node:child_process";
 import { createHash, generateKeyPairSync, randomUUID } from "node:crypto";
-import { closeSync, mkdirSync, openSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import {
+  closeSync,
+  mkdirSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { loadavg } from "node:os";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -15,7 +23,7 @@ import {
   signEd25519Payload,
 } from "../../src/infra/ed25519-signature.ts";
 import { stopChild } from "../lib/gateway-bench-child.ts";
-import { readProcessTreeCpuMs } from "../lib/gateway-bench-probes.ts";
+import { readGatewayBenchHostCounters, readProcessTreeCpuMs } from "../lib/gateway-bench-probes.ts";
 import {
   controlGatewayProfile,
   measureGatewayCpuUsage,
@@ -40,10 +48,16 @@ const { values } = parseArgs({
     entry: { type: "string", default: "dist/entry.js" },
     minutes: { type: "string", default: "10" },
     "settle-seconds": { type: "string", default: "60" },
+    "ready-timeout-seconds": { type: "string", default: "180" },
     "config-reloads": { type: "string", default: "0" },
+    "watcher-failure": { type: "boolean", default: false },
     "start-at": { type: "string" },
     port: { type: "string", default: "41563" },
     timers: { type: "boolean", default: false },
+    "fs-census": { type: "boolean", default: false },
+    "compile-cache": { type: "boolean", default: false },
+    "write-interval-ms": { type: "string" },
+    "host-samples": { type: "boolean", default: false },
     profile: { type: "boolean", default: false },
     allocations: { type: "boolean", default: false },
     subscribe: { type: "boolean", default: false },
@@ -62,6 +76,9 @@ if (values.profile && values.allocations) {
 if (Boolean(values["sql-observer"]) !== Boolean(values["sql-output"])) {
   throw new Error("--sql-observer and --sql-output must be supplied together");
 }
+if (values["watcher-failure"] && values.entry !== "src/entry.ts") {
+  throw new Error("--watcher-failure requires --entry src/entry.ts");
+}
 const sqlOutput = values["sql-output"] ? path.resolve(values["sql-output"]) : undefined;
 const sqlPhase = (phase: string) => {
   if (sqlOutput) {
@@ -73,12 +90,20 @@ if (sqlOutput) {
   sqlPhase("boot");
 }
 const output = path.resolve(values.output);
+const instrumented = values.timers || values["fs-census"];
 const integer = (raw: string, label: string, min: number) =>
   parseStrictIntegerOption({ raw, label, min, fallback: min });
 const minutes = integer(values.minutes, "--minutes", 1);
 const settleSeconds = integer(values["settle-seconds"], "--settle-seconds", 0);
+const readyTimeoutSeconds = integer(values["ready-timeout-seconds"], "--ready-timeout-seconds", 1);
 const configReloads = integer(values["config-reloads"], "--config-reloads", 0);
-const needsDevice = values.subscribe || configReloads > 0;
+const writeIntervalMs =
+  values["write-interval-ms"] === undefined
+    ? 0
+    : integer(values["write-interval-ms"], "--write-interval-ms", 1);
+const scopes = ["operator.read", ...(writeIntervalMs ? ["operator.write"] : [])];
+const needsDevice =
+  values.subscribe || configReloads > 0 || values["watcher-failure"] || writeIntervalMs > 0;
 const traceGc = configReloads === 0;
 const port = integer(values.port, "--port", 40000);
 const startAt = values["start-at"] ? integer(values["start-at"], "--start-at", 1) : undefined;
@@ -100,8 +125,12 @@ if (state) {
 const config: OpenClawConfig = state
   ? JSON.parse(readFileSync(path.join(state, "openclaw.json"), "utf8"))
   : { ...BASE_GATEWAY_BENCH_CONFIG };
-mkdirSync(output); // Never overwrite artifacts from an earlier run.
+mkdirSync(output);
 mkdirSync(path.join(output, "tmp"));
+const censusDirectory = values["fs-census"] ? path.join(output, "fs-census") : undefined;
+if (censusDirectory) {
+  mkdirSync(censusDirectory);
+}
 const configPath = path.join(output, "openclaw.json");
 const origin = "https://idle-measure.example";
 writeFileSync(
@@ -120,9 +149,7 @@ writeFileSync(
           userHeader: "x-forwarded-user",
           requiredHeaders: ["x-forwarded-proto"],
           allowUsers: ["idle-measure"],
-          ...(needsDevice
-            ? { deviceAutoApprove: { enabled: true, scopes: ["operator.read"] } }
-            : {}),
+          ...(needsDevice ? { deviceAutoApprove: { enabled: true, scopes } } : {}),
         },
       },
     },
@@ -144,17 +171,26 @@ const env = createGatewayBenchEnv(path.join(state ?? output, "home"), configPath
     OPENCLAW_SYSTEMD_UNIT: `openclaw-idle-measure-${port}`,
     OPENCLAW_IDLE_MEASURE_CHANNEL: channel,
     OPENCLAW_IDLE_MEASURE_TIMERS: values.timers ? "1" : "0",
-    NODE_DISABLE_COMPILE_CACHE: "1",
+    ...(censusDirectory ? { OPENCLAW_IDLE_MEASURE_FS_CENSUS: censusDirectory } : {}),
+    OPENCLAW_IDLE_MEASURE_WATCHER_FAILURE: values["watcher-failure"] ? "1" : "0",
+    OPENCLAW_BENCH_TRACE_GC: traceGc ? "1" : "0",
+    ...(values["compile-cache"]
+      ? {
+          NODE_COMPILE_CACHE: path.join(output, "compile-cache"),
+          NODE_DEBUG_NATIVE: "COMPILE_CACHE",
+          NODE_DISABLE_COMPILE_CACHE: "1",
+          OPENCLAW_PACKAGED_COMPILE_CACHE_RESPAWNED: "gateway",
+        }
+      : { NODE_DISABLE_COMPILE_CACHE: "1" }),
   },
 });
 const args = [
   ...gatewayBenchCpuProfileArgs(values["cpu-profile-dir"]),
-  ...(traceGc ? ["--trace-gc-nvp"] : []),
   "--import",
   path.resolve("scripts/tsx.mjs"),
   "--import",
   path.resolve("scripts/lib/gateway-bench-profile-preload.ts"),
-  ...(values.timers
+  ...(instrumented || values["watcher-failure"]
     ? ["--import", path.resolve("scripts/perf/idle-gateway-measure-preload.mjs")]
     : []),
   path.resolve(values.entry),
@@ -176,6 +212,38 @@ process.once("SIGINT", interrupt);
 process.once("SIGTERM", interrupt);
 const wait = (ms: number) => delay(ms, undefined, { signal: abort.signal });
 const samples: unknown[] = [];
+const hostSamples: ReturnType<typeof readGatewayBenchHostCounters>[] = [];
+let hostTimer: ReturnType<typeof setInterval> | undefined;
+async function watcherCommand(action: "watcher-fail" | "watcher-count") {
+  const id = randomUUID();
+  const reply = Promise.withResolvers<{ watchNotifications?: number; error?: string }>();
+  const onMessage = (message: {
+    channel?: string;
+    id?: string;
+    watchNotifications?: number;
+    error?: string;
+  }) => {
+    if (message.channel === channel && message.id === id) {
+      reply.resolve(message);
+    }
+  };
+  child!.on("message", onMessage);
+  child!.send({ channel, action, id });
+  try {
+    const result = await Promise.race([
+      reply.promise,
+      wait(15_000).then(() => {
+        throw new Error(`Watcher command timed out: ${action}`);
+      }),
+    ]);
+    if (result.error) {
+      throw new Error(result.error);
+    }
+    return result;
+  } finally {
+    child!.off("message", onMessage);
+  }
+}
 async function sample() {
   const id = randomUUID();
   const rows: unknown[] = [];
@@ -199,6 +267,11 @@ async function sample() {
     load: loadavg(),
     processTreeCpuMs: readProcessTreeCpuMs(child!.pid),
     rows,
+    fsCensus: censusDirectory
+      ? readdirSync(censusDirectory)
+          .filter((name) => name.endsWith(".json"))
+          .map((name) => JSON.parse(readFileSync(path.join(censusDirectory, name), "utf8")))
+      : undefined,
   };
   samples.push(value);
   writeFileSync(path.join(output, "samples.json"), JSON.stringify(samples, null, 2));
@@ -217,7 +290,7 @@ try {
     closeSync(log);
   }
   writeFileSync(path.join(output, "gateway.pid"), String(child.pid));
-  const deadline = Date.now() + 180_000;
+  const deadline = Date.now() + readyTimeoutSeconds * 1000;
   while (
     !(await fetch(`http://127.0.0.1:${port}/readyz`, { signal: abort.signal }).then(
       (r) => r.ok,
@@ -264,7 +337,6 @@ try {
     platform: process.platform,
     mode: "ui",
   };
-  const scopes = ["operator.read"];
   let device;
   if (needsDevice) {
     const { nonce, ts } = await Promise.race([
@@ -318,9 +390,18 @@ try {
   }
   sqlPhase("settle");
   await wait(settleSeconds * 1000);
+  const cpuProfilePath = path.join(output, "idle.cpuprofile");
+  if (values.profile && values["watcher-failure"]) {
+    await controlGatewayProfile(child, "cpu", "start", cpuProfilePath, { includeWorkers: true });
+  }
   const reloads: Array<{ requests: number; elapsedMs: number }> = [];
-  for (let index = 0; index < configReloads; index++) {
-    sqlPhase(`reload-${index + 1}`);
+  let watcherRecovery: Awaited<ReturnType<typeof watcherCommand>> | undefined;
+  for (let index = 0; index < configReloads + (values["watcher-failure"] ? 1 : 0); index++) {
+    const forceFailure = values["watcher-failure"] && index === 0;
+    sqlPhase(forceFailure ? "watcher-failure" : `reload-${index + 1}`);
+    if (forceFailure) {
+      await watcherCommand("watcher-fail");
+    }
     const nextConfig: OpenClawConfig = JSON.parse(readFileSync(configPath, "utf8"));
     const level = nextConfig.logging?.level === "debug" ? "info" : "debug";
     nextConfig.logging = { ...nextConfig.logging, level };
@@ -328,6 +409,9 @@ try {
     const pendingPath = `${configPath}.pending`;
     writeFileSync(pendingPath, JSON.stringify(nextConfig));
     renameSync(pendingPath, configPath);
+    if (forceFailure) {
+      await wait(2000);
+    }
     let requests = 0;
     for (;;) {
       const response = await client.request("config.get", {});
@@ -351,6 +435,10 @@ try {
       await wait(100);
     }
     reloads.push({ requests, elapsedMs: performance.now() - started });
+    if (forceFailure) {
+      await wait(2000);
+      watcherRecovery = await watcherCommand("watcher-count");
+    }
     sqlPhase(`reload-settle-${index + 1}`);
     await wait(1000);
   }
@@ -360,15 +448,14 @@ try {
     }
     await wait(startAt - Date.now());
   }
-  if (values.timers) {
+  if (instrumented) {
     child.send({ channel, action: "enable" });
     await sample();
   }
-  const cpuProfilePath = path.join(output, "idle.cpuprofile");
   const heapProfilePath = path.join(output, "idle.heapprofile");
   const diagnosticsId = path.join(output, "idle-diagnostics");
-  if (values.profile) {
-    await controlGatewayProfile(child, "cpu", "start", cpuProfilePath);
+  if (values.profile && !values["watcher-failure"]) {
+    await controlGatewayProfile(child, "cpu", "start", cpuProfilePath, { includeWorkers: true });
   }
   if (values.allocations) {
     await controlGatewayProfile(child, "heap", "start", heapProfilePath, {
@@ -382,18 +469,68 @@ try {
       : await startGatewayDiagnostics(child, diagnosticsId);
   const cpuBefore = await readGatewayCpuUsage(child);
   const start = Date.now();
+  const compileLogStart = values["compile-cache"] ? statSync(logPath).size : 0;
+  const writeRequests: Array<{
+    scheduledAtEpochMs: number;
+    startedAtEpochMs: number;
+    endedAtEpochMs: number;
+    elapsedMs: number;
+  }> = [];
+  let lastTrigger: string | undefined;
+  let nextWrite = start;
+  if (values["host-samples"]) {
+    hostSamples.push(readGatewayBenchHostCounters());
+    hostTimer = setInterval(() => hostSamples.push(readGatewayBenchHostCounters()), 1000);
+    hostTimer.unref();
+  }
   console.log(JSON.stringify({ ready: true, pid: child.pid, start, minutes, output }));
   for (let minute = 1; minute <= minutes; minute++) {
     sqlPhase(`steady-${minute}`);
-    await wait(Math.max(0, start + minute * 60_000 - Date.now()));
+    const until = start + minute * 60_000;
+    if (writeIntervalMs) {
+      while (Date.now() < until) {
+        await wait(Math.max(0, Math.min(nextWrite, until) - Date.now()));
+        if (Date.now() >= until) {
+          break;
+        }
+        const trigger = `synthetic-wake-${writeRequests.length % 2}`;
+        const began = performance.now();
+        const reply = await client.request("voicewake.set", { triggers: [trigger] });
+        if (
+          !reply.ok ||
+          !isRecord(reply.payload) ||
+          !Array.isArray(reply.payload.triggers) ||
+          reply.payload.triggers.length !== 1 ||
+          reply.payload.triggers[0] !== trigger
+        ) {
+          throw new Error(`Shared-state write failed: ${JSON.stringify(reply)}`);
+        }
+        const ended = performance.now();
+        writeRequests.push({
+          scheduledAtEpochMs: nextWrite,
+          startedAtEpochMs: performance.timeOrigin + began,
+          endedAtEpochMs: performance.timeOrigin + ended,
+          elapsedMs: ended - began,
+        });
+        lastTrigger = trigger;
+        nextWrite = Math.max(nextWrite + writeIntervalMs, Date.now());
+      }
+    } else {
+      await wait(Math.max(0, until - Date.now()));
+    }
     if (failure) {
       throw failure;
     }
     console.log(
-      JSON.stringify({ minute, load: loadavg(), ...(values.timers ? await sample() : {}) }),
+      JSON.stringify({ minute, load: loadavg(), ...(instrumented ? await sample() : {}) }),
     );
   }
   const endedAt = Date.now();
+  clearInterval(hostTimer);
+  if (values["host-samples"]) {
+    hostSamples.push(readGatewayBenchHostCounters());
+  }
+  const compileLogEnd = values["compile-cache"] ? statSync(logPath).size : 0;
   const cpuAfter = await readGatewayCpuUsage(child);
   if (values.allocations) {
     await controlGatewayProfile(child, "heap", "stop", heapProfilePath);
@@ -419,6 +556,20 @@ try {
           values.allocations ? heapProfilePath : diagnosticsId,
           values.allocations ? "heap" : "diagnostics",
         );
+  if (lastTrigger !== undefined) {
+    const reply = await client.request("voicewake.get", {});
+    if (
+      !reply.ok ||
+      !isRecord(reply.payload) ||
+      !Array.isArray(reply.payload.triggers) ||
+      reply.payload.triggers.length !== 1 ||
+      reply.payload.triggers[0] !== lastTrigger
+    ) {
+      throw new Error("Shared-state write readback did not match the final acknowledged trigger");
+    }
+  }
+  const writeLatencies = writeRequests.map((request) => request.elapsedMs);
+  const sortedWriteLatencies = writeLatencies.toSorted((a, b) => a - b);
   writeFileSync(
     path.join(output, "result.json"),
     JSON.stringify(
@@ -431,6 +582,7 @@ try {
         minutes,
         settleSeconds,
         reloads,
+        watcherRecovery,
         subscribe: values.subscribe,
         channels: values.channels,
         sqlOutput,
@@ -440,6 +592,30 @@ try {
         endedAtEpochMs: endedAt,
         durationMs: endedAt - start,
         timers: values.timers,
+        fsCensus: values["fs-census"],
+        writes: writeIntervalMs
+          ? {
+              intervalMs: writeIntervalMs,
+              count: writeLatencies.length,
+              readbackVerified: lastTrigger !== undefined,
+              latenciesMs: writeLatencies,
+              requests: writeRequests,
+              medianMs: sortedWriteLatencies[Math.floor(sortedWriteLatencies.length / 2)],
+              p95Ms: sortedWriteLatencies[Math.ceil(sortedWriteLatencies.length * 0.95) - 1],
+            }
+          : undefined,
+        compileCache: values["compile-cache"]
+          ? {
+              reads: (
+                readFileSync(logPath)
+                  .subarray(compileLogStart, compileLogEnd)
+                  .toString()
+                  .match(/\[compile cache\] reading cache from /g) ?? []
+              ).length,
+              logStart: compileLogStart,
+              logEnd: compileLogEnd,
+            }
+          : undefined,
         cpu: { ...measureGatewayCpuUsage(cpuBefore, cpuAfter), before: cpuBefore, after: cpuAfter },
         diagnostics,
         promotion,
@@ -453,6 +629,7 @@ try {
             }
           : undefined,
         samples,
+        hostSamples: values["host-samples"] ? hostSamples : undefined,
       },
       null,
       2,
@@ -461,6 +638,7 @@ try {
 } catch (error) {
   failure = error instanceof Error ? error : new Error(String(error));
 } finally {
+  clearInterval(hostTimer);
   sqlPhase("shutdown");
   closing = true;
   client?.close();

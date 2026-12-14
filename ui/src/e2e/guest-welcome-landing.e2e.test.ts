@@ -8,6 +8,7 @@ import {
   installMockGateway,
   type ControlUiMockGatewayScenario,
 } from "../test-helpers/control-ui-e2e.ts";
+import { chatMessage } from "./chat-flow.test-support.ts";
 import { createControlUiE2eSuite } from "./control-ui-e2e-suite.test-support.ts";
 import { ownerRoster, sessionPerson } from "./session-ownership-fixtures.test-support.ts";
 
@@ -37,29 +38,16 @@ function guestScenario(
   overrides: ControlUiMockGatewayScenario = {},
 ): ControlUiMockGatewayScenario {
   return {
-    // The restricted role shape Visitor Access requires for invited guests.
     operatorScopes: ["operator.sessions.write"],
     operatorSessionCap: "view",
     presenceUsers: [{ self: true, id: sam.id, name: sam.label }],
     featureMethods: [...defaultControlUiFeatureMethods, GUEST_WELCOME_ENSURE_METHOD],
     sessionTranscripts: {
       [welcome.key]: {
-        messages: [
-          {
-            role: "assistant",
-            content: [{ type: "text", text: "Welcome to OpenClaw Team, Sam." }],
-            timestamp: 1,
-          },
-        ],
+        messages: [chatMessage("assistant", "Welcome to OpenClaw Team, Sam.", { timestamp: 1 })],
       },
       [shared.key]: {
-        messages: [
-          {
-            role: "assistant",
-            content: [{ type: "text", text: "Onboarding notes." }],
-            timestamp: 1,
-          },
-        ],
+        messages: [chatMessage("assistant", "Onboarding notes.", { timestamp: 1 })],
       },
     },
     methodResponses: {
@@ -94,11 +82,7 @@ async function expectQuietLanding(
 suite.define(() => {
   it("lands a guest from Home on the welcome session once, then leaves Home reachable", async () => {
     await suite.withPage({ viewport: { width: 1280, height: 800 } }, async ({ page }) => {
-      const gateway = await installMockGateway(
-        page,
-        // Any call after creation reports the existing session.
-        guestScenario(ready(false)),
-      );
+      const gateway = await installMockGateway(page, guestScenario(ready(false)));
       await page.goto(suite.server.baseUrl);
       await expectBrowser(page).toHaveURL(onSession(welcome.sessionId));
       await expectBrowser(page.getByText("Welcome to OpenClaw Team, Sam.")).toBeVisible();
@@ -106,9 +90,7 @@ suite.define(() => {
       expect((await gateway.waitForRequest(GUEST_WELCOME_ENSURE_METHOD)).params).toEqual({});
       expect(await visitedKeys(page)).toHaveLength(1);
 
-      // Home stays Home on the next load: the welcome redirect happens once per browser.
       await page.goto(`${suite.server.baseUrl}chat/main`);
-      // The reloaded page has a fresh mock Gateway; it is asked again and stays put.
       await gateway.waitForRequest(GUEST_WELCOME_ENSURE_METHOD);
       await page.waitForTimeout(500);
       await expectBrowser(page).toHaveURL((url) => url.pathname.endsWith("/chat/main"));
@@ -150,20 +132,31 @@ suite.define(() => {
     await suite.withPage({ viewport: { width: 1280, height: 800 } }, async ({ page }) => {
       const gateway = await installMockGateway(
         page,
-        guestScenario({
-          sequence: [
-            { status: "failed", retryable: true, message: "Roboclaw is busy right now." },
-            { __mockError: { code: "UNAVAILABLE", message: "Gateway restarting" } },
-            ready(true),
-          ],
-        }),
+        guestScenario(
+          {
+            sequence: [
+              { status: "failed", retryable: true, message: "Roboclaw is busy right now." },
+              { __mockError: { code: "UNAVAILABLE", message: "Gateway restarting" } },
+              ready(true),
+            ],
+          },
+          { deferredMethods: [GUEST_WELCOME_ENSURE_METHOD] },
+        ),
       );
       await page.goto(suite.server.baseUrl);
+      await gateway.waitForRequest(GUEST_WELCOME_ENSURE_METHOD);
+      await gateway.deferNext(GUEST_WELCOME_ENSURE_METHOD);
+      await gateway.resolveDeferred(GUEST_WELCOME_ENSURE_METHOD, { status: "pending" });
+      const label = page.locator(".chat-guest-welcome-status .agent-chat__composer-status-text");
+      await expectBrowser(label).toHaveText("Setting up your welcome session…");
+      const pendingEdge = await label.evaluate((el) => el.getBoundingClientRect().left);
+      await gateway.waitForRequest(GUEST_WELCOME_ENSURE_METHOD, { after: 1 });
+      await gateway.resolveDeferred(GUEST_WELCOME_ENSURE_METHOD);
       const failure = page
         .getByRole("alert")
-        .filter({ hasText: "We couldn't set up your welcome session." });
+        .filter({ hasText: "Couldn’t set up your welcome session. Try again." });
       await expectBrowser(failure).toContainText("Roboclaw is busy right now.");
-      // The rest of the UI stays usable while the failure is shown.
+      expect(await label.evaluate((el) => el.getBoundingClientRect().left)).toBe(pendingEdge);
       await page.locator(`openclaw-app-sidebar [data-session-key="${shared.key}"]`).first().click();
       await expectBrowser(page.getByText("Onboarding notes.")).toBeVisible();
       await expectBrowser(failure).toBeVisible();
@@ -173,8 +166,7 @@ suite.define(() => {
       await expectBrowser(failure).toBeVisible();
       await failure.getByRole("button", { name: "Try again" }).click();
       await expectBrowser(page.locator(".chat-guest-welcome-status")).toHaveCount(0);
-      expect(await gateway.getRequests(GUEST_WELCOME_ENSURE_METHOD)).toHaveLength(3);
-      // Retried from a deep link: setup finishes quietly without moving the guest.
+      expect(await gateway.getRequests(GUEST_WELCOME_ENSURE_METHOD)).toHaveLength(4);
       await expectBrowser(page).toHaveURL(onSession(shared.sessionId));
     });
   });

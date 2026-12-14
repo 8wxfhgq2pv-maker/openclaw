@@ -8,7 +8,6 @@ import rawThreadStartResponseSchema from "./protocol-generated/json/v2/ThreadSta
 import rawTurnCompletedNotificationSchema from "./protocol-generated/json/v2/TurnCompletedNotification.json" with { type: "json" };
 import rawTurnStartResponseSchema from "./protocol-generated/json/v2/TurnStartResponse.json" with { type: "json" };
 
-/** The same normalized resources own build-time checks and runtime error diagnostics. */
 export function createCodexValidationSchemas() {
   const schemaBaseUrl = "https://openclaw.invalid/codex/";
   const sharedDefinitionsId = new URL("v2/CodexAppServerProtocolDefinitions.json", schemaBaseUrl)
@@ -16,11 +15,44 @@ export function createCodexValidationSchemas() {
   const normalize = (schema: Record<string, unknown>, name: string) =>
     normalizeJsonSchemaForTypeBox({ ...schema, $id: new URL(name, schemaBaseUrl).href });
 
+  const codexErrorInfoSchema = sharedDefinitionsSchema.definitions.CodexErrorInfo;
+  const agentMessageDisplaySchema = sharedDefinitionsSchema.definitions.AgentMessageDisplay;
+  const knownErrorVariantConstraints = codexErrorInfoSchema.anyOf.flatMap((variant) =>
+    "required" in variant
+      ? [{ anyOf: [{ not: { type: "object", required: variant.required } }, variant] }]
+      : [],
+  );
+
   return {
     context: {
       [sharedDefinitionsId]: normalizeJsonSchemaForTypeBox({
         ...sharedDefinitionsSchema,
         $id: sharedDefinitionsId,
+        definitions: {
+          ...sharedDefinitionsSchema.definitions,
+          AgentMessageDisplay: {
+            ...agentMessageDisplaySchema,
+            oneOf: [
+              ...agentMessageDisplaySchema.oneOf,
+              {
+                type: "object",
+                required: ["action"],
+                properties: {
+                  action: { type: "string" },
+                  blockType: { type: ["string", "null"] },
+                  checkTrustedContacts: { type: ["boolean", "null"] },
+                  cyberTrustedAccess: { type: ["boolean", "null"] },
+                  mode: false,
+                  version: false,
+                },
+              },
+            ],
+          },
+          CodexErrorInfo: {
+            ...codexErrorInfoSchema,
+            allOf: knownErrorVariantConstraints,
+          },
+        },
       }),
     },
     schemas: {

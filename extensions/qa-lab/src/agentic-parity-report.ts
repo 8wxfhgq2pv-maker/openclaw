@@ -4,16 +4,18 @@ import {
   formatRuntimeCacheCount,
   formatRuntimeCacheHitPercent,
   summarizeRuntimeParityCacheUsage,
+  type QaRuntimeParityCacheUsage,
 } from "./agentic-parity-cache-usage.js";
-import type {
-  QaRuntimeParityReport,
-  QaRuntimeParityScenarioReport,
-} from "./agentic-parity-runtime-report-contract.js";
 import {
   QA_AGENTIC_PARITY_SCENARIO_TITLES,
   QA_AGENTIC_PARITY_TOOL_BACKED_SCENARIO_TITLES,
 } from "./agentic-parity.js";
-import { pushQaReportListSection, type QaReportScenario } from "./report.js";
+import {
+  pushQaReportListSection,
+  readQaRestartCheckpoint,
+  type QaReportScenario,
+  type QaRestartTrace,
+} from "./report.js";
 import type { RuntimeId } from "./runtime-id.js";
 import type { RuntimeParityCacheDiagnostics } from "./runtime-parity-cache-diagnostics.js";
 import {
@@ -22,15 +24,18 @@ import {
   formatRuntimeWallClockMs,
   summarizeRuntimeParityTiming,
 } from "./runtime-parity-timing.js";
-import type { RuntimeParityDrift, RuntimeParityResult } from "./runtime-parity.js";
 import {
   isRuntimeParityResultPass,
   normalizeRuntimePair,
   resolveRuntimeParityUsagePolicy,
   runtimeParityCellStatus,
 } from "./runtime-parity.js";
+import type {
+  RuntimeParityDrift,
+  RuntimeParityResult,
+  RuntimeParityUsagePolicy,
+} from "./runtime-parity.types.js";
 
-// Historical summaries may omit run provenance. Validate labels only when it is present.
 type QaParityRunBlock = {
   primaryProvider?: string;
   primaryModel?: string;
@@ -54,15 +59,35 @@ type QaRuntimeParitySuiteScenario = QaReportScenario & {
   runtimeParity?: RuntimeParityResult;
 };
 
-type QaAgenticParityScenarioComparison = {
-  name: string;
-  candidateStatus: "pass" | "fail" | "skip" | "missing";
-  baselineStatus: "pass" | "fail" | "skip" | "missing";
-  candidateDetails?: string;
-  baselineDetails?: string;
-};
-
 type QaAgenticParityComparison = ReturnType<typeof buildQaAgenticParityComparison>;
+
+type QaRuntimeParityReport = ReturnType<typeof buildQaRuntimeParityReport>;
+
+type QaRuntimeParityScenarioReport = {
+  name: string;
+  status: "pass" | "fail";
+  runtimeParityUsage: RuntimeParityUsagePolicy;
+  drift: RuntimeParityDrift | "missing";
+  driftDetails?: string;
+  openclawStatus: "pass" | "fail" | "skip" | "missing";
+  codexStatus: "pass" | "fail" | "skip" | "missing";
+  openclawTokens: number;
+  codexTokens: number;
+  openclawUsage: QaRuntimeParityCacheUsage | null;
+  codexUsage: QaRuntimeParityCacheUsage | null;
+  openclawRestartTrace?: QaRestartTrace;
+  codexRestartTrace?: QaRestartTrace;
+  openclawCacheDiagnostics?: RuntimeParityCacheDiagnostics;
+  codexCacheDiagnostics?: RuntimeParityCacheDiagnostics;
+  openclawToolCalls: number;
+  codexToolCalls: number;
+  openclawWallClockMs: number | null;
+  codexWallClockMs: number | null;
+  openclawBootstrapWallClockMs?: number;
+  codexBootstrapWallClockMs?: number;
+  fasterRuntime: RuntimeId | "tie" | null;
+  speedupPercent: number | null;
+};
 
 const UNINTENDED_STOP_PATTERNS = [
   /incomplete turn/i,
@@ -74,7 +99,6 @@ const UNINTENDED_STOP_PATTERNS = [
   /did not continue/i,
 ] as const;
 
-// Passing prose can still disclose a runtime failure.
 const SUSPICIOUS_PASS_FAILURE_TONE_PATTERNS = [
   /incomplete turn/i,
   /\btimed out\b/i,
@@ -137,7 +161,6 @@ function computeQaAgenticParityMetrics(
       scenarioHasPattern(scenario, SUSPICIOUS_PASS_FAILURE_TONE_PATTERNS),
   ).length;
 
-  // Text-only scenarios must not inflate verified tool-call rates.
   const toolBackedScenarioCount = scenarios.filter((scenario) =>
     toolBackedTitleSet.has(scenario.name),
   ).length;
@@ -172,7 +195,6 @@ function requiredCoverageStatus(
   return scenario ? normalizeScenarioStatus(scenario.status) : "missing";
 }
 
-// Reject swapped candidate/baseline artifacts while accepting historical missing provenance.
 function verifySummaryLabelMatch(params: {
   summary: QaParitySuiteSummary;
   label: string;
@@ -184,7 +206,6 @@ function verifySummaryLabelMatch(params: {
   if (!runProvider || !runModel) {
     return;
   }
-  // Display labels are not provider/model provenance identifiers.
   const trimmed = params.label.trim();
   const separatorMatch = /^([a-z0-9][a-z0-9-]*)[/:]([a-z0-9][a-z0-9._-]*)$/.exec(trimmed);
   if (!separatorMatch) {
@@ -237,7 +258,6 @@ export function buildQaAgenticParityComparison(params: {
     role: "baseline",
   });
   const parityTitleSet: ReadonlySet<string> = new Set<string>(QA_AGENTIC_PARITY_SCENARIO_TITLES);
-  // Full-suite summaries may include unrelated scenarios; only the parity pack gates metrics.
   const candidateMetrics = computeQaAgenticParityMetrics(params.candidateSummary, parityTitleSet);
   const baselineMetrics = computeQaAgenticParityMetrics(params.baselineSummary, parityTitleSet);
 
@@ -260,18 +280,11 @@ export function buildQaAgenticParityComparison(params: {
       const baseline = baselineByName.get(name);
       const candidateStatus = requiredCoverageStatus(candidate);
       const baselineStatus = requiredCoverageStatus(baseline);
-      const comparison: QaAgenticParityScenarioComparison = {
-        name,
-        candidateStatus,
-        baselineStatus,
-      };
-      if (candidate?.details) {
-        comparison.candidateDetails = candidate.details;
-      }
-      if (baseline?.details) {
-        comparison.baselineDetails = baseline.details;
-      }
-      return comparison;
+      return Object.assign(
+        { name, candidateStatus, baselineStatus },
+        candidate?.details ? { candidateDetails: candidate.details } : {},
+        baseline?.details ? { baselineDetails: baseline.details } : {},
+      );
     });
 
   const failures: string[] = [];
@@ -281,7 +294,7 @@ export function buildQaAgenticParityComparison(params: {
   const requiredScenarioStatuses = QA_AGENTIC_PARITY_SCENARIO_TITLES.map((name) =>
     comparisonByName.get(name)!,
   );
-  const hasCoverageGap = (scenario: QaAgenticParityScenarioComparison) =>
+  const hasCoverageGap = (scenario: (typeof scenarioComparisons)[number]) =>
     [scenario.candidateStatus, scenario.baselineStatus].some(
       (status) => status === "missing" || status === "skip",
     );
@@ -291,7 +304,6 @@ export function buildQaAgenticParityComparison(params: {
       `Missing required parity scenario coverage for ${scenario.name}: ${params.candidateLabel}=${scenario.candidateStatus}, ${params.baselineLabel}=${scenario.baselineStatus}.`,
     );
   }
-  // Shared failures still fail the gate; missing/skipped cells were reported above.
   const requiredScenarioFailures = requiredScenarioStatuses.filter(
     (scenario) =>
       !hasCoverageGap(scenario) &&
@@ -302,7 +314,6 @@ export function buildQaAgenticParityComparison(params: {
       `Required parity scenario ${scenario.name} failed: ${params.candidateLabel}=${scenario.candidateStatus}, ${params.baselineLabel}=${scenario.baselineStatus}.`,
     );
   }
-  // Required coverage already has a diagnostic above.
   const coverageMismatch = scenarioComparisons.filter(
     (scenario) =>
       !parityTitleSet.has(scenario.name) &&
@@ -398,9 +409,23 @@ export function renderQaAgenticParityMarkdownReport(comparison: QaAgenticParityC
   return lines.join("\n");
 }
 
-export function buildQaRuntimeParityReport(params: {
-  summary: QaParitySuiteSummary;
-}): QaRuntimeParityReport {
+function restartTrace(cell?: RuntimeParityResult["cells"]["codex"]): QaRestartTrace | undefined {
+  if (cell?.restartTrace) {
+    return cell.restartTrace;
+  }
+  const checkpoint = cell?.status === "fail" && readQaRestartCheckpoint(cell.details);
+  return checkpoint
+    ? {
+        checkpoint,
+        turn: cell.toolCalls.some((c) => c.tool === "qa_restart_wait")
+          ? "session-model-output"
+          : "unknown",
+        gatewayRestarts: null,
+      }
+    : undefined;
+}
+
+export function buildQaRuntimeParityReport(params: { summary: QaParitySuiteSummary }) {
   const runtimePair = normalizeRuntimePair(params.summary.run?.runtimePair);
   const providerMode = params.summary.run?.providerMode;
   const requiresLiveUsage = providerMode?.startsWith("live-") === true;
@@ -436,6 +461,8 @@ export function buildQaRuntimeParityReport(params: {
       driftDetails: parity ? parity.driftDetails : scenario.details,
       openclawStatus: openclawCell ? runtimeParityCellStatus(openclawCell) : "missing",
       codexStatus: codexCell ? runtimeParityCellStatus(codexCell) : "missing",
+      openclawRestartTrace: restartTrace(openclawCell),
+      codexRestartTrace: restartTrace(codexCell),
       openclawTokens: openclawCell ? openclawCell.usage.totalTokens : 0,
       codexTokens: codexCell ? codexCell.usage.totalTokens : 0,
       openclawUsage:

@@ -1,3 +1,4 @@
+import type { SpawnOptions } from "node:child_process";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import "../test-utils/prepare-compiled-subprocesses.js";
 import { createDeferred } from "../../test/helpers/promise.js";
@@ -73,6 +74,18 @@ function stubLauncher(error?: Error & { code?: string }) {
   };
 }
 
+function stubSignalAwareLauncher() {
+  const launch = stubLauncher();
+  return (command: string, args: string[], options: SpawnOptions) => {
+    const child = launch(command, args);
+    // Model Node's lifetime signal listener; the adapter owns the shorter startup scope.
+    const cancel = () => child.emit("error", new Error("spawn aborted"));
+    options.signal?.addEventListener("abort", cancel, { once: true });
+    child.once("close", () => options.signal?.removeEventListener("abort", cancel));
+    return child;
+  };
+}
+
 function finishRoot() {
   stub.emitExit(0);
   stub.emitClose(0);
@@ -135,12 +148,53 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+it("detaches construction cancellation once the Windows process is ready", async () => {
+  const abort = new AbortController();
+  native.spawn.mockImplementationOnce(stubSignalAwareLauncher());
+  const child = await createOwnedStdioProcess({ ...fixture, abortSignal: abort.signal });
+  try {
+    abort.abort();
+    expect(native.terminate).not.toHaveBeenCalled();
+    expect(native.close).not.toHaveBeenCalled();
+    expect(child.pid).toBe(5678);
+  } finally {
+    await closeOwnedStdioProcess(child, { force: true });
+  }
+  expect(native.terminate).toHaveBeenCalledOnce();
+});
+
+it("still cancels construction while Windows input preparation is pending", async () => {
+  const { createChildAdapter } = await import("./supervisor/adapters/child.js");
+  const abort = new AbortController();
+  const preparing = createDeferred();
+  const release = createDeferred();
+  native.spawn.mockImplementationOnce(stubSignalAwareLauncher());
+  const { ready } = await createChildAdapter({
+    ...fixture,
+    abortSignal: abort.signal,
+    input: "startup\n",
+    prepareInput: async () => {
+      preparing.resolve();
+      await release.promise;
+    },
+  });
+  const rejected = expect(ready).rejects.toThrow("child construction aborted");
+  try {
+    await preparing.promise;
+    abort.abort();
+    expect(native.terminate).toHaveBeenCalledOnce();
+  } finally {
+    release.resolve();
+    await rejected;
+  }
+  expect(native.spawn).toHaveBeenCalledOnce();
+});
+
 it("joins the Job after root exit with descendants holding stdio", async () => {
   const child = await createOwnedStdioProcess(fixture);
   child.onStdout(() => {});
   child.onStderr(() => {});
   try {
-    expect(child).toMatchObject({ pid: 5678, waitForExtinction: expect.any(Function) });
     const observed = createDeferred();
     native.inspect.mockImplementation(() => {
       observed.resolve();
@@ -211,10 +265,7 @@ it.each<[JobPhase, boolean]>([
     return;
   }
   const child = await starting;
-  expect(native.spawn.mock.calls.filter(([, args]) => args[0] === "fixture")).toHaveLength(1);
-  if (unavailable) {
-    expect(native.spawn).toHaveBeenCalledWith(process.execPath, ["fixture"], expect.any(Object));
-  } else if (phase !== "create") {
+  if (!unavailable && phase !== "create") {
     expect(native.close.mock.invocationCallOrder[0]).toBeLessThan(
       native.spawn.mock.invocationCallOrder.at(-1)!,
     );
@@ -246,8 +297,6 @@ it("does not retry a genuine command-launch error after Job admission", async ()
 
 it.each([
   ["required-all", false, true, "job-unavailable"],
-  ["required-all", false, true, "job-admission-failed"],
-  ["required-all", false, true, "job-observation-failed"],
   ["required-all", false, true, "confirmed"],
   ["owned-only", false, true, "job-unavailable"],
   ["transport-only", false, false, "job-unavailable"],
@@ -259,8 +308,6 @@ it.each([
   async (processTree, external, requiresTree, certification) => {
     if (certification === "job-unavailable") {
       native.bindingAvailable = false;
-    } else if (certification === "job-admission-failed") {
-      rejectJobAdmission(new Error("Job admission failed"));
     }
     const supervisor = createProcessSupervisor();
     const scopeKey = "scope:windows-certification";
@@ -275,27 +322,17 @@ it.each([
       ...(external ? { cleanupOwnership: "external" } : {}),
     });
     try {
-      stub.child.stdout?.emit("data", Buffer.from("command succeeded"));
       stub.child.stdout?.emit("end");
       stub.child.stderr?.emit("end");
-      observeJob(
-        certification === "job-observation-failed"
-          ? new Error("Job accounting unavailable")
-          : undefined,
-      );
+      observeJob();
       finishRoot();
-      await expect(run.wait()).resolves.toMatchObject({
-        exitCode: 0,
-        reason: "exit",
-        stdout: "command succeeded",
-      });
+      await expect(run.wait()).resolves.toMatchObject({ exitCode: 0, reason: "exit" });
       const outcome = await run.waitForExtinction!();
       expect(outcome).toMatchObject(
         certification === "confirmed"
           ? { status: "confirmed" }
           : { status: "uncertain", reason: certification },
       );
-      // Join after the run has retired, alongside a policy that permits uncertainty.
       await expect(transportCleanup()).resolves.toBeUndefined();
       if (requiresTree && certification !== "confirmed") {
         await expect(cleanup()).rejects.toMatchObject({

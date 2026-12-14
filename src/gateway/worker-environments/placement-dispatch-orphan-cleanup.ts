@@ -1,26 +1,132 @@
+import { worktreeRegistryPublication } from "../../agents/worktrees/registry-publication.js";
 import {
   getActiveGatewayRootWorkCount,
   tryBeginGatewayRootWorkAdmission,
 } from "../../process/gateway-work-admission.js";
 import { withGitProcessOperation } from "../../process/spawn-diagnostics.js";
+import {
+  sessionChanges,
+  sessionChangeScopeAffectsStoredRows,
+} from "../../sessions/session-row-changes.js";
 import type { WorkerSessionPlacementIdentity } from "./placement-record.js";
 import type {
   PlacementRecoveryDeps,
   WorkerPlacementRecoveryAdmission,
 } from "./placement-recovery-contract.js";
+import { WorkerPlacementWorkspaceUnavailableError } from "./placement-workspace-unavailable.js";
 import {
   cleanupWorkerWorkspaceResultRef,
   deleteWorkerWorkspaceResultCleanupRefs,
 } from "./workspace-result-staging.js";
 
-/** One startup pass of orphan-ref cleanup: workspace roots resolved once, completed roots remembered. */
+type UnavailableTarget = WorkerPlacementWorkspaceUnavailableError["target"];
+
+type PendingWorkspaceLookup = {
+  placement: WorkerSessionPlacementIdentity;
+  target: UnavailableTarget | undefined;
+  dirty: boolean;
+};
+
 export type PendingWorkspaceResultOrphanCleanup = {
-  placements: WorkerSessionPlacementIdentity[];
+  placements: PendingWorkspaceLookup[];
   initialDiscoveryPending: boolean;
-  /** sessionId → workspace root, or null when the placement has no local root to clean. */
+  unresolved: Set<PendingWorkspaceLookup>;
   rootsBySession: Map<string, string | null>;
   completedRoots: Set<string>;
 };
+
+export function subscribeWorkspaceResultOrphanChanges(
+  getPass: () => PendingWorkspaceResultOrphanCleanup | undefined,
+): () => void {
+  const wake = (
+    pass: PendingWorkspaceResultOrphanCleanup,
+    matches: (target?: UnavailableTarget) => boolean,
+  ) => {
+    for (const lookup of pass.unresolved) {
+      if (matches(lookup.target)) {
+        lookup.dirty = true;
+        if (lookup.target) {
+          lookup.target = undefined;
+          pass.placements.push(lookup);
+        }
+      }
+    }
+  };
+  const stopSessions = sessionChanges.subscribeFacts((change) => {
+    const pass = getPass();
+    if (
+      !pass?.unresolved.size ||
+      (!sessionChangeScopeAffectsStoredRows(change) &&
+        !("all" in change && change.scope === "config"))
+    ) {
+      return;
+    }
+    if (
+      "sessionKey" in change &&
+      (change.scope === "transcript" ||
+        change.factsInvalidated === "category" ||
+        (!change.factsInvalidated &&
+          change.facts &&
+          !["entry", "replacement", "removed"].includes(change.facts.kind)))
+    ) {
+      return;
+    }
+    const scope =
+      "sessionKey" in change ? change : typeof change.scope === "object" ? change.scope : {};
+    wake(
+      pass,
+      (target) =>
+        !target ||
+        ((!("sessionKey" in change) || change.sessionKey === target.sessionKey) &&
+          ("sessionKey" in change || !scope.agentId || scope.agentId === target.agentId) &&
+          (!scope.storePath || scope.storePath === target.storePath)),
+    );
+  });
+  const stopWorktrees = worktreeRegistryPublication.subscribeFacts((change) => {
+    const pass = getPass();
+    if (!pass?.unresolved.size || (change.kind !== "committed" && change.kind !== "unknown")) {
+      return;
+    }
+    if (change.kind === "committed") {
+      let hasWorktree = false;
+      change.receipt.facts.forEach((_fact, key) => {
+        hasWorktree ||= key.startsWith('["worktrees",');
+      });
+      if (!hasWorktree) {
+        return;
+      }
+    }
+    wake(pass, (target) => {
+      if (target && !target.worktreeId) {
+        return false;
+      }
+      if (change.kind === "unknown") {
+        return true;
+      }
+      for (const [key, fact] of change.receipt.facts) {
+        if (fact.kind === "postimage" && "id" in fact.value) {
+          if (
+            !target ||
+            fact.value.id === target.worktreeId ||
+            (fact.value.owner_kind === "session" && fact.value.owner_id === target.sessionKey)
+          ) {
+            return true;
+          }
+        } else if (
+          key.startsWith('["worktrees",') &&
+          (!target || key === JSON.stringify(["worktrees", target.worktreeId]))
+        ) {
+          return true;
+        }
+      }
+      return false;
+    });
+  });
+  return () => {
+    stopSessions();
+    stopWorktrees();
+  };
+}
 
 export async function cleanupPendingWorkspaceResultOrphans(
   deps: PlacementRecoveryDeps,
@@ -32,8 +138,6 @@ export async function cleanupPendingWorkspaceResultOrphans(
   }
   const { placements } = deps;
   const { completedRoots, rootsBySession } = pass;
-  // Discover the startup set once, then rotate failed lookups instead of rescanning
-  // every unavailable workspace each minute. Snapshot the budget before requeueing.
   const attempts = pass.initialDiscoveryPending
     ? pass.placements.length
     : Math.min(pass.placements.length, 8);
@@ -41,18 +145,24 @@ export async function cleanupPendingWorkspaceResultOrphans(
     if (deps.isShuttingDown?.()) {
       return false;
     }
-    const placement = pass.placements.shift()!;
+    const lookup = pass.placements.shift()!;
+    const { placement } = lookup;
+    lookup.dirty = false;
     try {
       const workspace = await deps.resolveWorkspace(placement);
       rootsBySession.set(placement.sessionId, workspace.kind === "local" ? workspace.path : null);
-    } catch {
-      pass.placements.push(placement);
+      pass.unresolved.delete(lookup);
+    } catch (error) {
+      if (error instanceof WorkerPlacementWorkspaceUnavailableError && !lookup.dirty) {
+        lookup.target = error.target;
+      } else {
+        pass.placements.push(lookup);
+      }
     }
   }
   pass.initialDiscoveryPending = false;
-  let complete = pass.placements.length === 0;
+  let complete = pass.unresolved.size === 0;
   const workspaceSessions = new Map<string, string[]>();
-  // Admission includes previously resolved siblings, even if only one root was found this sweep.
   for (const [sessionId, root] of rootsBySession) {
     if (root === null) {
       continue;
@@ -61,8 +171,6 @@ export async function cleanupPendingWorkspaceResultOrphans(
     sessionIds.push(sessionId);
     workspaceSessions.set(root, sessionIds);
   }
-  // The existing minute sweep owns continuation; orphan refs carry no live authority.
-  // Keep serial session admission and bound cold-start work independently of history size.
   let remaining = 8;
   for (const [root, sessionIds] of workspaceSessions) {
     if (completedRoots.has(root)) {
@@ -115,7 +223,6 @@ export async function cleanupPendingWorkspaceResultOrphans(
       );
       complete = admitted && !deferred && complete;
     } catch {
-      // Cleanup refs are independently retryable after the next restart.
       completedRoots.add(root);
     } finally {
       idleAdmission.release();
