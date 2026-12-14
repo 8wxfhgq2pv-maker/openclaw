@@ -226,6 +226,41 @@ describe("Telegram registered action authority and input contracts", () => {
     },
   );
 
+  it.each(["123", "-1001"])(
+    "records topic creates in the metadata owner's scope for %s",
+    async (chatId) => {
+      cfg.agents = { ownership: "explicit", entries: { main: {}, ops: {} } };
+      cfg.bindings = [{ agentId: "ops", match: { channel: "telegram", accountId: "alerts" } }];
+      cfg.channels!.telegram!.defaultAccount = "alerts";
+      cfg.channels!.telegram!.accounts = { alerts: { botToken: "654321:topic-create-fixture" } };
+      cfg.channels!.telegram!.actions = { createForumTopic: true };
+      fixture.responseFor = (method) =>
+        method === "createForumTopic"
+          ? { message_thread_id: 77, name: "Weekly planning", icon_color: 7322096 }
+          : undefined;
+      await invoke("topic-create", { chatId, name: "Weekly planning" });
+      const ownerStore = resolveStorePath(cfg.session?.store, { agentId: "ops" });
+      const scope =
+        chatId === "123"
+          ? resolveTelegramDirectTopicNameCacheScope(ownerStore, "alerts")
+          : ownerStore;
+      expect(await getTopicName(chatId, 77, scope)).toBe("Weekly planning");
+      expect(
+        await getTopicName(
+          chatId,
+          77,
+          resolveTelegramDirectTopicNameCacheScope(ownerStore, "other"),
+        ),
+      ).toBeUndefined();
+      expect(
+        await getTopicName(chatId, 77, resolveStorePath(cfg.session?.store, { agentId: "main" })),
+      ).toBeUndefined();
+      if (chatId === "123") {
+        expect(await getTopicName(chatId, 77, ownerStore)).toBeUndefined();
+      }
+    },
+  );
+
   it("requires host-owned current-message authority for reactions, edits and deletes", async () => {
     const params = {
       chatId: "telegram:-1001:topic:77",

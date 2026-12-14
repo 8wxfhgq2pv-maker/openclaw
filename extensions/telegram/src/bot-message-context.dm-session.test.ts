@@ -33,6 +33,7 @@ import { closeOpenClawStateDatabaseAsync } from "openclaw/plugin-sdk/sqlite-runt
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import {
   apiCalls,
+  apiResponses,
   chat,
   commandMessage,
   createBot,
@@ -42,10 +43,12 @@ import {
   from,
   harness,
   photo,
+  publishTelegramTestConfig,
 } from "./bot.create-telegram-bot.native-pipeline.test-support.js";
 import { telegramBotInfoForTest } from "./bot.create-telegram-bot.test-support.js";
 import { setTelegramPluginStateRuntimeForTests } from "./runtime-state.test-support.js";
 import { resetTelegramTopicNameCacheForTest } from "./runtime.test-support.js";
+import { createForumTopicTelegram } from "./send-forum-topics.js";
 
 let cfg: OpenClawConfig;
 let storePath: string;
@@ -383,6 +386,27 @@ describe("Telegram recorded session destinations", () => {
     const serviceCalls = apiCalls.mock.calls.slice(callsBefore).map(([method]) => method);
     expect(serviceCalls).not.toContain("sendMessage");
     expect(serviceCalls).not.toContain("sendChatAction");
+  });
+
+  it("carries a bot-created private topic title into the first ordinary message session", async () => {
+    publishTelegramTestConfig(cfg);
+    apiResponses.set("createForumTopic", {
+      ok: true,
+      result: { message_thread_id: 77, name: "Weekly planning", icon_color: 7322096 },
+    });
+    await createForumTopicTelegram(String(chat.id), "Weekly planning", { cfg });
+    const bot = await createBot(false, true, cfg, true);
+    await receive(bot, {
+      ...commandMessage("first ordinary message"),
+      chat,
+      message_thread_id: 77,
+      is_topic_message: true,
+    });
+    expect(harness.replySpy.mock.calls[0]?.[0]).toMatchObject({
+      ThreadLabel: "Weekly planning",
+      SessionKey: privateTopicKey,
+    });
+    expect(entry(privateTopicKey)?.topicName).toBe("Weekly planning");
   });
 
   it("does not create a private topic session from a title-only service update", async () => {
