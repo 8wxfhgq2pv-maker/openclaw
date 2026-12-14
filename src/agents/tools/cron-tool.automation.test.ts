@@ -64,7 +64,9 @@ describe("automation invocation tools", () => {
     (state) => {
       const invocation = state === "inactive" ? undefined : createInvocation(state === "paced");
       const tool = invocation?.tool ?? createTestCronTool({ runId, selfRemoveOnlyJobId: jobId });
-      expect(tool.description.includes("scratch_get")).toBe(state !== "inactive");
+      expect(tool.description.includes('{"action":"scratch_get"}')).toBe(state !== "inactive");
+      expect(tool.description.includes('{"action":"scratch_set"}')).toBe(state !== "inactive");
+      expect(tool.description.includes('{"action":"record_result"')).toBe(state !== "inactive");
       expect(tool.description.includes("record_result")).toBe(state !== "inactive");
       expect(
         tool.description.includes(
@@ -81,6 +83,7 @@ describe("automation invocation tools", () => {
           "a delivered report or alert that only asks recipients to act records done or progress",
         ),
       ).toBe(state !== "inactive");
+      expect(tool.description.includes('{"action":"next_check"')).toBe(state === "paced");
       expect(tool.description.includes("next_check")).toBe(state === "paced");
       const conversation = { agentSessionKey: "agent:main:main" };
       const user = createTestCronTool(conversation);

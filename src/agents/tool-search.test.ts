@@ -1281,6 +1281,41 @@ describe("Tool Search", () => {
     );
   });
 
+  it("keeps action names invalid as tool ids and shows the owning tool call shape when in scope", async () => {
+    const automations = fakeTool("automations", "Schedule and record automation outcomes");
+    automations.parameters = {
+      type: "object",
+      properties: {
+        action: {
+          type: "string",
+          enum: ["status", "list", "record_result"],
+        },
+      },
+    } as AnyAgentTool["parameters"];
+    const { dispatch } = catalogFixture([automations]);
+    await expect(dispatch("record_result", { outcome: "done", summary: "ok" })).rejects.toThrow(
+      /Unknown tool id: record_result\. .*call \{[\"']action[\"']: ?[\"']record_result[\"']\} on automations/,
+    );
+
+    const managementOnly = fakeTool("automations", "Inspect automations without recording");
+    managementOnly.parameters = {
+      type: "object",
+      properties: {
+        action: {
+          type: "string",
+          enum: ["status", "list", "get", "remove"],
+        },
+      },
+    } as AnyAgentTool["parameters"];
+    const outOfScope = catalogFixture([managementOnly]);
+    await expect(
+      outOfScope.dispatch("record_result", { outcome: "done", summary: "ok" }),
+    ).rejects.toThrow("Unknown tool id: record_result");
+    await expect(
+      outOfScope.dispatch("record_result", { outcome: "done", summary: "ok" }),
+    ).rejects.not.toThrow(/\{[\"']action[\"']: ?[\"']record_result[\"']\}/);
+  });
+
   it("redirects mistaken skill IDs to admitted instructions during callExactId", async () => {
     const catalogRef = createToolSearchCatalogRef();
     registerHeadlessToolSearchCatalog({ catalogRef, tools: [fakeTool("read", "Read a file")] });
