@@ -424,4 +424,42 @@ describe("matrix message actions", () => {
     expect(doRequest).not.toHaveBeenCalled();
     expect(getRelations).not.toHaveBeenCalled();
   });
+
+  it("pages older room history when before is the previous nextBatch", async () => {
+    const firstPage = createMessagesClient({
+      chunk: [message("$newer", "newer", 20)],
+    });
+    firstPage.doRequest.mockResolvedValueOnce({
+      chunk: [message("$newer", "newer", 20)],
+      start: "start-0",
+      end: "next-batch-1",
+    });
+    const first = await readHistory({ client: firstPage.client, limit: 1 });
+    expect(first.nextBatch).toBe("next-batch-1");
+    expect(firstPage.doRequest).toHaveBeenCalledWith(
+      "GET",
+      `/_matrix/client/v3/rooms/${encodeURIComponent(ROOM)}/messages`,
+      { dir: "b", limit: 1, from: undefined },
+    );
+
+    const secondPage = createMessagesClient({
+      chunk: [message("$older", "older", 10)],
+    });
+    secondPage.doRequest.mockResolvedValueOnce({
+      chunk: [message("$older", "older", 10)],
+      start: "next-batch-1",
+      end: "next-batch-2",
+    });
+    const second = await readHistory({
+      client: secondPage.client,
+      limit: 1,
+      before: first.nextBatch ?? undefined,
+    });
+    expect(second.messages.map((event) => event.eventId)).toEqual(["$older"]);
+    expect(secondPage.doRequest).toHaveBeenCalledWith(
+      "GET",
+      `/_matrix/client/v3/rooms/${encodeURIComponent(ROOM)}/messages`,
+      { dir: "b", limit: 1, from: "next-batch-1" },
+    );
+  });
 });

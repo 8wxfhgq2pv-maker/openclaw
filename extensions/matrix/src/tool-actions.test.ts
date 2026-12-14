@@ -253,6 +253,46 @@ describe("Matrix public message actions", () => {
     expect(mocks.readMatrixMessages).not.toHaveBeenCalled();
   });
 
+  it("rejects pageToken on read and still pages older history with before=nextBatch", async () => {
+    const nextBatch = "s123_456_789";
+    const pageTokenError =
+      "Matrix read does not support pageToken; pass the previous nextBatch as before for older messages.";
+    await expectError(
+      runMatrixAction("read", { roomId, limit: 10, pageToken: nextBatch }, enabledCfg, account),
+      pageTokenError,
+    );
+    expect(mocks.withAuthorizedMatrixReadTarget).not.toHaveBeenCalled();
+    expect(mocks.readMatrixMessages).not.toHaveBeenCalled();
+
+    const older = makeMessage("$older", "older message");
+    mocks.readMatrixMessages.mockResolvedValueOnce({
+      messages: [older],
+      nextBatch: "s000_111",
+      prevBatch: nextBatch,
+    });
+    const result = await runScoped("read", { roomId, limit: 10, before: nextBatch });
+    expect(mocks.readMatrixMessages).toHaveBeenCalledWith(roomId, {
+      ...authorizedOpts,
+      limit: 10,
+      before: nextBatch,
+    });
+    expect(result.details).toEqual({
+      ok: true,
+      roomId,
+      messages: [
+        {
+          ...older,
+          id: "$older",
+          authorTag: "@alice:example.org",
+          content: "older message",
+          ts: "2025-06-15T15:06:40.000Z",
+        },
+      ],
+      nextBatch: "s000_111",
+      prevBatch: nextBatch,
+    });
+  });
+
   it("applies account action overrides before authorizing or fetching exact reads", async () => {
     await expect(
       runMatrixAction(
