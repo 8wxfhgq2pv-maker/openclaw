@@ -27,6 +27,7 @@ import * as rootModule from "../infra/openclaw-root.js";
 import { PACKAGE_RELEASE_MIN_AGE_MS } from "../infra/package-release-retention.js";
 import { createGatewayUpdateLifecycle } from "../infra/update-check-lifecycle.js";
 import type * as UpdateInstallStatus from "../infra/update-install-status.js";
+import { readOwedUpdateSteps, recordUpdateRunOwedStep } from "../infra/update-run-ledger.js";
 import { UPDATE_RUN_TEXT_LIMIT } from "../infra/update-run-limits.js";
 import { renderUpdateRunSummary } from "../infra/update-run-notice.js";
 import {
@@ -467,6 +468,90 @@ it.each([false, true])(
     expect(maintenanceWarning).toHaveBeenCalledExactlyOnceWith(message);
     expect(await listUpdateRunsAsync()).toEqual(before ? [before] : []);
     expect(notices).toEqual([]);
+  },
+);
+
+it.each([
+  {
+    phase: "converges and activates",
+    plugins: createPostCorePluginUpdateResult({
+      status: "ok",
+      changed: true,
+      reloadTargets: [{ pluginId: "example", installHash: "1".repeat(64) }],
+    }),
+    settles: true,
+  },
+  {
+    phase: "defers on a config conflict",
+    plugins: createPostCorePluginUpdateResult({
+      status: "warning",
+      warnings: [
+        {
+          reason: "plugin-config-conflict",
+          message: "Plugin finalization deferred because config changed.",
+          guidance: ["openclaw plugins doctor"],
+        },
+      ],
+    }),
+    settles: false,
+  },
+] as const)(
+  "an earlier plugin-convergence debt $phase on a later managed retry (settles=$settles)",
+  async ({ plugins, settles }) => {
+    await useState("openclaw-boot-plugin-settle-");
+    openOpenClawStateDatabase({ env: process.env });
+    const owed = {
+      id: "plugin-convergence" as const,
+      reason: "Gateway generation 2: replacement not applied.",
+    };
+    const earlier = await writes.createUpdateRunAsync({ trigger: "cli" });
+    await writes.finishUpdateRunAsync(earlier.runId, {
+      status: "succeeded",
+      after: { version: "2026.12.10" },
+    });
+    expect(recordUpdateRunOwedStep(earlier.runId, owed.id, owed.reason)).toBe(true);
+    expect(readOwedUpdateSteps()).toEqual([{ ...owed, runId: earlier.runId }]);
+
+    const later = await writes.createUpdateRunAsync({ trigger: "control-ui" });
+    await writes.finishUpdateRunAsync(later.runId, {
+      status: "succeeded",
+      after: { version: VERSION },
+    });
+    const targets = plugins.reloadTargets ?? [];
+    const reload = vi.fn(async () => ({
+      operationId: "reload",
+      generation: 4,
+      pluginIds: targets.map((target) => target.pluginId),
+    }));
+    if (targets.length > 0) {
+      vi.mocked(resolvePluginBatchReload).mockResolvedValueOnce(reload);
+    }
+    vi.mocked(runCommandWithTimeout).mockResolvedValueOnce({
+      stdout: JSON.stringify(plugins),
+      stderr: "",
+      code: 0,
+      signal: null,
+      killed: false,
+      termination: "exit",
+    });
+
+    await bootReady();
+    await Promise.all(backgroundWork);
+
+    expect(readOwedUpdateSteps()).toEqual(
+      settles ? [] : [{ ...owed, runId: earlier.runId }],
+    );
+    expect(await getUpdateRunAsync(later.runId)).toMatchObject({
+      steps: expect.arrayContaining([
+        expect.objectContaining({
+          step: "plugins",
+          status: "completed",
+        }),
+      ]),
+    });
+    if (targets.length > 0) {
+      expect(reload).toHaveBeenCalledExactlyOnceWith(targets);
+    }
   },
 );
 
