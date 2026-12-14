@@ -314,3 +314,22 @@ it("rejects an exact plugin name combined with search fields", async () => {
   expect(registry.detail).not.toHaveBeenCalled();
   expect(registry.plugins).not.toHaveBeenCalled();
 });
+
+it("names clawhub when rejecting an explicit non-current-source send", async () => {
+  await expect(
+    search(
+      { query: "x", kind: "plugin", plugin: "x" },
+      "Ordinary send with a placeholder clawhub field.",
+      undefined,
+      {
+        channel: "webchat",
+        target: "agent:main:dashboard:other-session",
+      },
+    ),
+  ).rejects.toThrow(
+    "ClawHub recommendation cards require the current Control UI conversation. For an ordinary send, remove the clawhub field and keep channel and target.",
+  );
+  expect(registry.plugins).not.toHaveBeenCalled();
+  expect(registry.detail).not.toHaveBeenCalled();
+});
+
