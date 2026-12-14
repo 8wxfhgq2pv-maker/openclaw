@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { createCliExitFailoverError } from "../../agents/cli-runner/exit-error.js";
 import * as modelsConfigState from "../../agents/models-config-state.js";
 import { PreparedModelRuntimeOwnerNotPublishedError } from "../../agents/prepared-model-runtime.errors.js";
 import { resolveSimpleCompletionSelectionForAgent } from "../../agents/simple-completion-selection.js";
@@ -615,5 +616,132 @@ describe("runtime.llm.complete isolated agent runtime", () => {
       message: refusal.message,
       cause: refusal,
     });
+  });
+
+  it("fails over unpinned isolated completions after a Claude weekly-limit rate_limit", async () => {
+    const weekly = "You've hit your weekly limit · resets Dec 18 at 2am (UTC)";
+    const llm = createRuntimeLlm({
+      getConfig: () => ({
+        agents: {
+          defaults: {
+            model: {
+              primary: "anthropic/claude-opus-5-5",
+              fallbacks: ["google/gemini-4-neon"],
+            },
+          },
+        },
+      }),
+      authority: { allowComplete: true },
+    });
+    hoisted.resolveSimpleCompletionSelectionForAgent.mockReturnValue({
+      provider: "anthropic",
+      modelId: "claude-opus-5-5",
+      profileId: "anthropic:cli",
+      agentDir: "/tmp/main",
+    });
+    hoisted.runIsolatedCompletion
+      .mockRejectedValueOnce(
+        createCliExitFailoverError({
+          context: { provider: "anthropic", model: "claude-opus-5-5" },
+          candidates: [weekly],
+          retryEmptyFailure: false,
+        }),
+      )
+      .mockResolvedValueOnce({
+        text: "backup-ok",
+        provider: "google",
+        model: "gemini-4-neon",
+        owner: { kind: "harness", id: "openclaw" },
+        usage: {
+          input: 1,
+          output: 1,
+          cacheRead: 0,
+          cacheWrite: 0,
+          totalTokens: 2,
+        },
+      });
+
+    await expect(llm.complete(isolatedRequest())).resolves.toMatchObject({
+      text: "backup-ok",
+      provider: "google",
+      model: "gemini-4-neon",
+    });
+    expect(hoisted.runIsolatedCompletion).toHaveBeenCalledTimes(2);
+    expect(hoisted.runIsolatedCompletion.mock.calls[0]?.[0]).toEqual(
+      expect.objectContaining({
+        provider: "anthropic",
+        model: "claude-opus-5-5",
+        authProfileId: "anthropic:cli",
+      }),
+    );
+    expect(hoisted.runIsolatedCompletion.mock.calls[1]?.[0]).toEqual(
+      expect.objectContaining({
+        provider: "google",
+        model: "gemini-4-neon",
+        authProfileId: undefined,
+      }),
+    );
+    expect(hoisted.runIsolatedCompletion.mock.calls[0]?.[0].abortSignal).toBe(
+      hoisted.runIsolatedCompletion.mock.calls[1]?.[0].abortSignal,
+    );
+  });
+
+  it("keeps explicit isolated model pins on a single candidate after rate_limit", async () => {
+    const weekly = "You've hit your weekly limit · resets Dec 18 at 2am (UTC)";
+    const llm = createRuntimeLlm({
+      getConfig: () => ({
+        agents: {
+          defaults: {
+            model: {
+              primary: "anthropic/claude-opus-5-5",
+              fallbacks: ["google/gemini-4-neon"],
+            },
+          },
+        },
+        plugins: {
+          entries: {
+            "pin-plugin": {
+              llm: {
+                allowModelOverride: true,
+                allowedModels: ["anthropic/claude-opus-5-5", "google/gemini-4-neon"],
+              },
+            },
+          },
+        },
+      }),
+      authority: { allowComplete: true },
+    });
+    hoisted.resolveSimpleCompletionSelectionForAgent.mockReturnValue({
+      provider: "anthropic",
+      modelId: "claude-opus-5-5",
+      profileId: "anthropic:cli",
+      agentDir: "/tmp/main",
+    });
+    hoisted.runIsolatedCompletion.mockRejectedValueOnce(
+      createCliExitFailoverError({
+        context: { provider: "anthropic", model: "claude-opus-5-5" },
+        candidates: [weekly],
+        retryEmptyFailure: false,
+      }),
+    );
+
+    await expect(
+      withPluginRuntimePluginScope({ pluginId: "pin-plugin" }, () =>
+        llm.complete(
+          isolatedRequest({
+            model: "anthropic/claude-opus-5-5",
+          }),
+        ),
+      ),
+    ).rejects.toMatchObject({
+      code: "LLM_COMPLETION_FAILED",
+    });
+    expect(hoisted.runIsolatedCompletion).toHaveBeenCalledOnce();
+    expect(hoisted.runIsolatedCompletion.mock.calls[0]?.[0]).toEqual(
+      expect.objectContaining({
+        provider: "anthropic",
+        model: "claude-opus-5-5",
+      }),
+    );
   });
 });
