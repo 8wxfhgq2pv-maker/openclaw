@@ -70,6 +70,43 @@ it.skipIf(!supportsSpawnBrokerCommandTransport()).each(["removed", "loader failu
   },
 );
 
+it("hides Windows console windows for direct execFile probes", async () => {
+  vi.mocked(execFile).mockClear();
+  expect((await prepareChildRuntimeViability()).publish().available).toBe(true);
+  expect(execFile).toHaveBeenCalledWith(
+    process.execPath,
+    ["--version"],
+    expect.objectContaining({ windowsHide: true }),
+    expect.any(Function),
+  );
+});
+
+it.skipIf(!supportsSpawnBrokerCommandTransport())(
+  "forwards windowsHide through broker spawnExeca probes",
+  async () => {
+    const directory = directories.make("openclaw-runtime-broker-hide-");
+    const execPath = path.join(directory, "node");
+    await fs.symlink(process.execPath, execPath);
+    const broker = createSpawnBrokerHost();
+    try {
+      await broker.ready();
+      const probes = vi.spyOn(broker, "spawnExeca");
+      await runWithSpawnBroker(broker, async () => {
+        expect((await prepareChildRuntimeViability({ execPath })).publish()).toEqual({
+          execPath,
+          available: true,
+        });
+      });
+      expect(probes).toHaveBeenCalledWith(
+        [execPath, "--version"],
+        expect.objectContaining({ windowsHide: true }),
+      );
+    } finally {
+      await broker.close();
+    }
+  },
+);
+
 it("diagnoses a failed launch without synchronous runtime filesystem checks", async () => {
   const error = Object.assign(new Error("synthetic child launch failure"), {
     code: "EACCES",

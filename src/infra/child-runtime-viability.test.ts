@@ -111,6 +111,18 @@ it.each([false, true])("probes pre-handshake IPC failures (broken: %s)", (broken
   expect(readChildRuntimeViability({ execPath }).available).toBe(!broken);
 });
 
+it("hides Windows console windows for the shared spawnSync runtime probe", () => {
+  mockProbe({ stdout: "v26.12.0", stderr: "", status: 0, signal: null });
+  expect(
+    classifyChildRuntimeFailure({ execPath: "/fixture/replaced-node", signal: "SIGABRT" }),
+  ).toBeUndefined();
+  expect(spawnSync).toHaveBeenCalledWith(
+    "/fixture/replaced-node",
+    ["--version"],
+    expect.objectContaining({ windowsHide: true }),
+  );
+});
+
 it("retains prepared refusals across other paths and honors a later same-path failure", async () => {
   const directory = directories.make("openclaw-runtime-publication-");
   const missing = path.join(directory, "missing");
