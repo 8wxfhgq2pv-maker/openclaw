@@ -553,7 +553,7 @@ export async function runMessageAction(
   }
   if (params.clawhub !== undefined) {
     throw new Error(
-      'ClawHub recommendation cards require action="send" to the current Control UI conversation; omit channel and target.',
+      "ClawHub recommendation cards require the current Control UI conversation. For an ordinary send, remove the clawhub field and keep channel and target.",
     );
   }
 
