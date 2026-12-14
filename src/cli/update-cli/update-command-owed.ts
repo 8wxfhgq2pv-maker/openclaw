@@ -138,6 +138,20 @@ export function retryOwedPluginSteps(
   };
 }
 
+export function settleOwedPluginConvergence(
+  plugins: PostCorePluginUpdateResult | undefined,
+  options: Parameters<typeof readOwedUpdateSteps>[0] = {},
+): void {
+  if (!pluginPhaseConverged(plugins)) {
+    return;
+  }
+  for (const held of readOwedUpdateSteps(options)) {
+    if (held.id === "plugin-convergence") {
+      settleUpdateRunOwedStep(held.runId, held.id, options);
+    }
+  }
+}
+
 export async function shellProfileStillOwes(reason: string): Promise<string | undefined> {
   return (await checkShellCompletionStatus(CLI_NAME)).usesSlowPattern ? reason : undefined;
 }

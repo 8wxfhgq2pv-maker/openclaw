@@ -2,6 +2,11 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { collectPluginReloadTargets } from "../cli/update-cli/update-command-plugin-records.js";
+import {
+  finishUpdateRun,
+  readOwedUpdateSteps,
+  recordUpdateRunOwedStep,
+} from "../infra/update-run-ledger.js";
 import { getUpdateRunAsync } from "../infra/update-run-reader.js";
 import { createUpdateRunAsync } from "../infra/update-run-write.async.js";
 import {
@@ -166,6 +171,52 @@ export function registerAlreadyCurrentUpdateTests() {
             expect.objectContaining({ message: "Run `openclaw plugins update --all` to retry." }),
           );
         }
+      } finally {
+        await closeOpenClawStateDatabaseAsync();
+        closeOpenClawStateDatabaseForTest();
+      }
+    });
+
+    it("settles an earlier plugin-convergence debt after a successful already-current retry", async () => {
+      const { checkout, sha } = await repository();
+      vi.stubEnv("OPENCLAW_STATE_DIR", path.join(root, "state"));
+      vi.stubEnv("GIT_COMMIT", sha);
+      await fs.writeFile(
+        path.join(checkout, "openclaw.mjs"),
+        [
+          "import fs from 'node:fs';",
+          "fs.writeFileSync('plugins-argv.json', JSON.stringify(process.argv.slice(2)));",
+          `console.log(${JSON.stringify(JSON.stringify(pluginResult({})))});`,
+        ].join("\n"),
+      );
+      try {
+        openOpenClawStateDatabase({ env: process.env });
+        const earlier = await createUpdateRunAsync({
+          trigger: "cli",
+          before: { version: "2026.11.20" },
+        });
+        finishUpdateRun(earlier.runId, { status: "succeeded" });
+        const owed = {
+          id: "plugin-convergence" as const,
+          reason: "Gateway generation 2: replacement not applied.",
+        };
+        expect(recordUpdateRunOwedStep(earlier.runId, owed.id, owed.reason)).toBe(true);
+        expect(readOwedUpdateSteps()).toEqual([{ ...owed, runId: earlier.runId }]);
+
+        const run = await createUpdateRunAsync({
+          trigger: "cli",
+          before: { version: "2026.11.21" },
+        });
+        const outcome = await prepareUpdate({
+          runId: run.runId,
+          runningRoot: checkout,
+          runningVersion: "2026.11.21",
+          channel: "dev",
+          sha,
+          node,
+        });
+        expect(outcome).toMatchObject({ status: "current", pluginsChanged: false });
+        expect(readOwedUpdateSteps()).toEqual([]);
       } finally {
         await closeOpenClawStateDatabaseAsync();
         closeOpenClawStateDatabaseForTest();

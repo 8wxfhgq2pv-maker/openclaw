@@ -154,6 +154,11 @@ export async function prepareUpdate(params: {
       acceptCapabilities: params.acceptCapabilities,
     });
     await recordStep(step);
+    if (step.status === "completed") {
+      const { settleOwedPluginConvergence } =
+        await import("../cli/update-cli/update-command-owed.js");
+      settleOwedPluginConvergence(plugins, { env });
+    }
     await finishRun({ status: "skipped", reason: "already-current" });
     undoPinChannel = false;
     return { status: "current", version, pluginsChanged: plugins?.changed === true };

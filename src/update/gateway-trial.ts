@@ -4,6 +4,7 @@ import { isGatewayProtocolResponseError } from "../../packages/gateway-client/sr
 import { wakeUpdateRunWatcher } from "../gateway/update-run-watcher.js";
 import { servingGitReleaseSlot } from "../infra/git-release-paths.js";
 import { resolveOpenClawPackageRoot } from "../infra/openclaw-root.js";
+import type { PostCorePluginUpdateResult } from "../cli/update-cli/update-command-plugins-internals.js";
 import { createPluginMaintenanceRetry } from "../infra/update-run-notice.js";
 import { getUpdateRunAsync, getUpdateRunStatusAsync } from "../infra/update-run-reader.js";
 import type { UpdateRunStep } from "../infra/update-run-record.js";
@@ -37,6 +38,7 @@ export function schedulePluginMaintenance(): void {
       }
       let pluginIds: string[] = [];
       let step: UpdateRunStep | undefined;
+      let plugins: PostCorePluginUpdateResult | undefined;
       try {
         const [
           { runPluginMaintenance },
@@ -74,6 +76,7 @@ export function schedulePluginMaintenance(): void {
           timeoutMs: 10 * 60_000,
         });
         step = result.step;
+        plugins = result.plugins;
         const targets = result.plugins?.reloadTargets ?? [];
         pluginIds = targets.map((target) => target.pluginId);
         if (targets.length > 0) {
@@ -136,6 +139,11 @@ export function schedulePluginMaintenance(): void {
         wakeUpdateRunWatcher(lastRun.runId);
       } else if (step.detail || step.failureFacts) {
         log.warn([step.detail, step.failureFacts?.[0]?.message].filter(Boolean).join("\n"));
+      }
+      if (step.status === "completed") {
+        const { settleOwedPluginConvergence } =
+          await import("../cli/update-cli/update-command-owed.js");
+        settleOwedPluginConvergence(plugins);
       }
     }, getAsyncWorkSignal()),
   );

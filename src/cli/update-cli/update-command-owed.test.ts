@@ -2,7 +2,11 @@ import { afterEach, expect, it, vi } from "vitest";
 import { useAutoCleanupTempDirTracker } from "../../../test/helpers/temp-dir.js";
 import * as ledger from "../../infra/update-run-ledger.js";
 import * as state from "../../state/openclaw-state-db.js";
-import { recordOwedUpdateStep, settleOwedStepsAfterFinalization } from "./update-command-owed.js";
+import {
+  recordOwedUpdateStep,
+  settleOwedPluginConvergence,
+  settleOwedStepsAfterFinalization,
+} from "./update-command-owed.js";
 import {
   createOwedPluginStepWarning,
   createPostCorePluginUpdateResult,
@@ -93,6 +97,40 @@ it.each([
     expect(reported).toEqual(owed ? [step] : []);
     expect(ledger.readOwedUpdateSteps(options)).toEqual(
       owed ? [{ ...step, runId: run.runId }] : [],
+    );
+  },
+);
+
+it.each([
+  { phase: "converges", status: "ok" as const, warnings: [], settles: true },
+  {
+    phase: "defers on a config conflict",
+    status: "warning" as const,
+    warnings: [{ reason: "plugin-config-conflict" as const, message: "config changed", guidance: [] }],
+    settles: false,
+  },
+])(
+  "managed plugin retry $phase settles earlier plugin-convergence debt=$settles",
+  ({ status, warnings, settles }) => {
+    const options = { env: { OPENCLAW_STATE_DIR: tempDirs.make("openclaw-update-owed-") } };
+    const earlier = ledger.createUpdateRun({ trigger: "cli" }, options).runId;
+    ledger.finishUpdateRun(earlier, { status: "succeeded" }, options);
+    const step = { id: "plugin-convergence" as const, reason: "replacement not applied" };
+    ledger.recordUpdateRunOwedStep(earlier, step.id, step.reason, options);
+    ledger.recordUpdateRunOwedStep(earlier, "shell-completion", "profile still slow", options);
+
+    settleOwedPluginConvergence(
+      createPostCorePluginUpdateResult({ status, warnings }),
+      options,
+    );
+
+    expect(ledger.readOwedUpdateSteps(options)).toEqual(
+      settles
+        ? [{ id: "shell-completion", runId: earlier, reason: "profile still slow" }]
+        : [
+            { ...step, runId: earlier },
+            { id: "shell-completion", runId: earlier, reason: "profile still slow" },
+          ],
     );
   },
 );
