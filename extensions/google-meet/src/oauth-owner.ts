@@ -59,16 +59,19 @@ export async function resolveManagedGoogleMeetAccessToken(
     );
     let observed = await store.observe("current");
     if (observed.value?.lineage !== lineage) {
+      const credential: Credential = { refreshToken: oauth.refreshToken };
+      if (oauth.accessToken !== undefined) {
+        credential.accessToken = oauth.accessToken;
+      }
+      if (oauth.expiresAt !== undefined) {
+        credential.expiresAt = oauth.expiresAt;
+      }
       const initialized = await store.compareAndApply("current", observed.comparison, {
         operation: "update",
         action: "set",
         value: {
           lineage,
-          credential: {
-            accessToken: oauth.accessToken,
-            refreshToken: oauth.refreshToken,
-            expiresAt: oauth.expiresAt,
-          },
+          credential,
         },
       });
       observed =
