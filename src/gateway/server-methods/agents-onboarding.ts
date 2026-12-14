@@ -29,6 +29,7 @@ import {
   OPENCLAW_TRANSCRIPT_ARTIFACT_API,
   OPENCLAW_TRANSCRIPT_ARTIFACT_PROVIDER,
 } from "../../shared/transcript-only-openclaw-assistant.js";
+import { withAgentCreationProbeCredentialAccess } from "../../system-agent/setup-inference-creation-credential-access.js";
 import { verifySetupInferenceConfig } from "../../system-agent/setup-inference-turn.js";
 import type { TemplateSetupReport } from "../../templates/conversation.js";
 import { TEMPLATE_AGENT_OPENING_MESSAGE } from "../../templates/conversation.js";
@@ -99,15 +100,24 @@ export async function prepareAgentOnboarding(
     ...(params.model ? { model: params.model } : {}),
     ...(params.workspace ? { workspace: params.workspace } : {}),
   });
-  const verification = await verifySetupInferenceConfig({
-    config: candidate,
-    agentId,
-    modelTarget: "primary",
-    requireExecutionOwner: false,
-    runtime: createSystemAgentGatewayRuntime(),
-    assertSourceCurrent: assertCurrent,
-    signal: options.signal,
-  });
+  const verification = await withAgentCreationProbeCredentialAccess(
+    {
+      config: candidate,
+      agentId,
+      modelTarget: "primary",
+      signal: options.signal,
+    },
+    () =>
+      verifySetupInferenceConfig({
+        config: candidate,
+        agentId,
+        modelTarget: "primary",
+        requireExecutionOwner: false,
+        runtime: createSystemAgentGatewayRuntime(),
+        assertSourceCurrent: assertCurrent,
+        signal: options.signal,
+      }),
+  );
   assertCurrent();
   if (!verification.ok) {
     throw new Error(verification.error);
