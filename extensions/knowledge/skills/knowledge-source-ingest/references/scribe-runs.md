@@ -33,6 +33,18 @@ The prompt names how far back to start (today, or the last 7 or 30 days, in the
 owner's time zone), whether the Slack user token may be used, and whether
 direct messages and group DMs are included.
 
+**Working files.** Captures, normalized JSONL, transcripts and manifests must
+stay where `knowledge_attach_file` can read them. Before step 1, make a private
+folder inside the agent workspace with `mktemp -d .knowledge-slack.XXXXXX`;
+first remove any `.knowledge-slack.*` folder in the workspace that is more than
+two hours old (left by a run that was killed). Stage every `channel-list` and
+`read` capture, normalized JSONL, transcript and manifest there. Never stage
+under `/tmp` or `$TMPDIR`: those paths are outside the authorized workspace and
+`knowledge_attach_file` refuses them. When the run ends, whether it finished,
+stopped early or failed, remove that folder with `rm -rf`. Call this skill's
+`scripts/` by their full path. In a sandboxed session `knowledge_attach_file`
+is refused: retain with `knowledge_attach` instead ([sources](sources.md)).
+
 1. **Plugin.** Tool search for the `message` tool and check that the Slack
    channel offers the `read` and `channel-list` actions. If `read` is missing,
    or Slack says no account is configured or running, stop with
@@ -80,6 +92,9 @@ direct messages and group DMs are included.
      `types: ["public_channel", "private_channel", "im", "mpim"]` to the
      listings above. Read each DM with the `readAs` of the listing that
      returned it. Otherwise keep the default types (channels only).
+   - Omit every `im` whose `userId` is `USLACKBOT`. Slackbot DMs appear in
+     listings but `read` returns `channel_not_found` with either token, so
+     never schedule them.
 
    Each listing's top-level `teamId` is the workspace of its channel IDs; the
    source key is `slack:<teamId>/<channel id>`.
@@ -107,6 +122,12 @@ direct messages and group DMs are included.
      `hasMore` is true, `read` again with `after` set to the newest reply
      received. A reply to a thread that has no entry (quiet for 90 days, or
      older than `start`) is not seen.
+   - **Unreadable.** When `read` returns `channel_not_found` or
+     `not_in_channel`, treat the conversation as unreadable: `record` its
+     `channel/<channel id>` entry with today's date and no `newest`, do not
+     count it as a failure or toward the run's ingested channels, and move on.
+     That finished date rotates it behind unread channels on the next run.
+     Leave other read errors as failures that keep the old entries.
 
    Use each returned file directly; never transcribe or regenerate message
    JSON from tool display text, and never invent timestamps or pagination.
@@ -122,16 +143,17 @@ direct messages and group DMs are included.
    up with another action. Write a mentioned user by the name the transcript
    shows, not as `<@U…>`. Run
    `scripts/chat-transcript.mjs` with the source key for a line-stable
-   transcript.
+   transcript. Write normalized outputs into the run's working folder.
 7. **Snapshot and plan.** Follow steps 1, 3 and 4 of the procedure: find the
    canonical source page and prior snapshots by `slack:<team>/<channel>`, run
    `scripts/source-manifest.mjs snapshot` over the normalized JSONL for the
    interval read (`--completeness partial`), and `plan` it against
-   overlapping prior manifests. Learn from Slack snapshots are always
-   `partial`: thread reads start at different points than the history read,
-   and replies under roots without an entry are never read, so Slack
-   reads can't prove a message is gone. A missing message is never treated as
-   deleted.
+   overlapping prior manifests. Stage the snapshot manifest in the run's
+   working folder so `knowledge_attach_file` can retain it. Learn from Slack
+   snapshots are always `partial`: thread reads start at different points than
+   the history read, and replies under roots without an entry are never read,
+   so Slack reads can't prove a message is gone. A missing message is never
+   treated as deleted.
 8. **Ingest.** Run step 5 of the procedure: ingest the substantive
    discussions (decisions, commitments, plans, project news, introductions)
    through `knowledge-ingest`, with `knowledge-entities` for the people,
@@ -142,14 +164,16 @@ direct messages and group DMs are included.
    `record` the thread entries read, then its channel entry (today's date, the
    newest `ts`) last, so an interrupted run never advances a channel past
    threads it did not save. A channel that failed keeps its old entries, so
-   the next run reads it again. A channel you start, you finish:
-   reading or digesting it is not a stopping point. A scheduled run's message
-   sets how many channels with new messages it ingests; without one, ingest
-   every channel. That number is a target, not a limit: compaction keeps what
-   you published, so a long run is no reason to stop early.
+   the next run reads it again. An unreadable conversation from step 5 is not
+   a failure: its finished date is already recorded. A channel you start, you
+   finish: reading or digesting it is not a stopping point. A scheduled run's
+   message sets how many channels with new messages it ingests; without one,
+   ingest every channel. That number is a target, not a limit: compaction keeps
+   what you published, so a long run is no reason to stop early.
 10. Count channels read and left for a later run, messages read, discussions
     ingested, and pages and claims written. The status line gives counts only:
-    never a channel name, author or message text.
+    never a channel name, author or message text. Remove the working folder
+    before writing it.
 
 ## Learn from Mail
 
