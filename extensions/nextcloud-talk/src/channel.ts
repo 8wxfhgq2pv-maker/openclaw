@@ -136,6 +136,7 @@ const nextcloudTalkMessageAdapter = defineChannelMessageAdapter({
       }
       const account = resolveNextcloudTalkAccount({ cfg: ctx.cfg, accountId: ctx.accountId });
       if (
+        ctx.audioAsVoice !== true &&
         account.enabled &&
         !account.config.apiUser?.trim() &&
         account.config.apiPassword === undefined &&
@@ -211,6 +212,13 @@ export const nextcloudTalkPlugin: ChannelPlugin<ResolvedNextcloudTalkAccount> =
         reactions: true,
         threads: false,
         media: true,
+        tts: {
+          voice: {
+            synthesisTarget: "audio-file",
+            audioFileFormats: ["mp3", "wav", "audio/mpeg", "audio/wav"],
+            captionedFinalText: true,
+          },
+        },
         nativeCommands: false,
         blockStreaming: true,
       },
@@ -227,7 +235,6 @@ export const nextcloudTalkPlugin: ChannelPlugin<ResolvedNextcloudTalkAccount> =
           resolveAccount: adaptScopedAccountAccessor(resolveNextcloudTalkAccount),
           inspectAccount: (cfg, accountId) => {
             const account = inspectNextcloudTalkAccount({ cfg, accountId });
-            // Diagnostics expose presence only; operational callers retain the actual server URL.
             return { ...account, baseUrl: account.baseUrl ? "[set]" : "[missing]" };
           },
           defaultAccountId: resolveDefaultNextcloudTalkAccountId,
@@ -269,8 +276,6 @@ export const nextcloudTalkPlugin: ChannelPlugin<ResolvedNextcloudTalkAccount> =
             agentId,
             channel: "nextcloud-talk",
             accountId,
-            // Room tokens do not reveal whether inbound keys by room or sender id.
-            // Keep delivery behavior, but reject this route for explicit session selection.
             recipientSessionExact: false,
             peer: {
               kind: "group",

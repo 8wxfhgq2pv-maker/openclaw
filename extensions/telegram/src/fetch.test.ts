@@ -27,6 +27,7 @@ const setGlobalDispatcher = vi.hoisted(() => vi.fn());
 const TEST_UNDICI_RUNTIME_DEPS_KEY = "__OPENCLAW_TEST_UNDICI_RUNTIME_DEPS__";
 type MockDispatcherInstance = {
   options?: Record<string, unknown> | string;
+  compose?: () => MockDispatcherInstance;
   destroy: ReturnType<typeof vi.fn>;
   close: ReturnType<typeof vi.fn>;
 };
@@ -35,6 +36,7 @@ const { AgentCtor, EnvHttpProxyAgentCtor, ProxyAgentCtor } = vi.hoisted(() => {
   const constructor = () =>
     vi.fn(function (this: MockDispatcherInstance, options?: MockDispatcherInstance["options"]) {
       this.options = options;
+      this.compose = () => this;
       this.destroy = vi.fn(async () => undefined);
       this.close = vi.fn(async () => undefined);
     });
@@ -292,6 +294,14 @@ describe("resolveTelegramFetch", () => {
     const transport = resolveTelegramTransport(undefined, {
       network: { autoSelectFamily: false, dnsResultOrder: "verbatim" },
     });
+    expect(AgentCtor).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        connect: expect.objectContaining({
+          autoSelectFamily: false,
+          autoSelectFamilyAttemptTimeout: 300,
+        }),
+      }),
+    );
     const url = "https://api.telegram.org/botfixture/getMe";
     try {
       await expect(transport.fetch(url, init)).resolves.toBe(response);
@@ -321,26 +331,6 @@ describe("resolveTelegramFetch", () => {
     expect(callerDispatcher.destroy).not.toHaveBeenCalled();
     await expect(transport.fetch(url, init)).rejects.toThrow("Telegram transport is closed");
     expect(undiciFetch).toHaveBeenCalledTimes(2);
-  });
-
-  it.each([
-    { network: { dnsResultOrder: "verbatim" as const }, expected: true },
-    { network: { dnsResultOrder: "ipv4first" as const, autoSelectFamily: true }, expected: true },
-    { network: { dnsResultOrder: "verbatim" as const, autoSelectFamily: false }, expected: false },
-  ])("preserves family selection overrides: $network", async ({ network, expected }) => {
-    const transport = resolveTelegramTransport(undefined, { network });
-    try {
-      expect(AgentCtor).toHaveBeenLastCalledWith(
-        expect.objectContaining({
-          connect: expect.objectContaining({
-            autoSelectFamily: expected,
-            autoSelectFamilyAttemptTimeout: 300,
-          }),
-        }),
-      );
-    } finally {
-      await transport.close();
-    }
   });
 
   it.each([
@@ -410,6 +400,14 @@ describe("resolveTelegramFetch", () => {
     vi.stubEnv("OPENCLAW_TELEGRAM_DNS_RESULT_ORDER", "verbatim");
     undiciFetch.mockResolvedValueOnce({ ok: true } as Response);
     const transport = resolveTelegramTransport();
+    expect(AgentCtor).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        connect: expect.objectContaining({
+          autoSelectFamily: true,
+          autoSelectFamilyAttemptTimeout: 300,
+        }),
+      }),
+    );
 
     await expect(
       transport.sourceFetch("https://api.telegram.org/botTOKEN/getFile"),
@@ -679,7 +677,6 @@ describe("resolveTelegramFetch", () => {
             awaitGateBeforeSettlement(started.promise, pending, "Telegram fetch did not start"),
             context.signal,
           );
-          // Destruction cannot replace a network failure whose rejection is already queued.
           failed.reject(failure);
           await withinTest(transport.close(), context.signal);
           const settled = await withinTest(outcome, context.signal);
@@ -704,12 +701,10 @@ describe("resolveTelegramFetch", () => {
 
       const transport = resolveTelegramTransport(undefined, STICKY_IPV4_FALLBACK_NETWORK);
 
-      // Trigger fallback chain so the two lazy fallback dispatchers are instantiated.
       await transport.fetch("https://api.telegram.org/botx/getMe");
 
       undiciFetch.mockResolvedValueOnce({ ok: true } as Response);
       await transport.fetch("https://api.telegram.org/botx/sendMessage");
-      // Default + two pooled fallbacks + the selected fallback's fresh-send pool.
       expect(AgentCtor).toHaveBeenCalledTimes(4);
       const instances = AgentCtor.mock.instances;
       expect(instances).toHaveLength(4);

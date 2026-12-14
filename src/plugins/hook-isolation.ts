@@ -1,4 +1,5 @@
 import { isOwnedTranscriptPayload } from "../config/sessions/transcript-json.js";
+import { isDeeplyFrozenPlainData } from "../shared/immutable-data.js";
 import { projectModelContextMessages } from "../shared/model-context-message.js";
 import type { PluginHookName } from "./types.js";
 
@@ -12,7 +13,6 @@ function containsSharedMemory(value: unknown, seen: Set<object>, sourceData = fa
     return false;
   }
   if (ArrayBuffer.isView(value)) {
-    // Native clones read backing slots, not custom view properties or accessors.
     const prototype =
       value instanceof DataView ? DataView.prototype : Object.getPrototypeOf(Uint8Array.prototype);
     return (
@@ -61,10 +61,16 @@ function containsSharedMemory(value: unknown, seen: Set<object>, sourceData = fa
     }
     return false;
   }
+  if (!sourceData && (Array.isArray(value) || Object.getPrototypeOf(value) === Object.prototype)) {
+    for (const key of Reflect.ownKeys(value)) {
+      if (containsSharedMemory(Reflect.get(value, key), seen)) {
+        return true;
+      }
+    }
+    return false;
+  }
   if (sourceData && !(value instanceof Error) && !Array.isArray(value)) {
     const prototype = Object.getPrototypeOf(value);
-    // Non-plain values retain their native clone semantics. Inspect their
-    // actual snapshots below rather than their ignored custom properties.
     if (prototype !== Object.prototype && prototype !== null) {
       return false;
     }
@@ -90,13 +96,10 @@ function containsSharedMemory(value: unknown, seen: Set<object>, sourceData = fa
 
 export function cloneHookIsolationValue<T>(hookName: PluginHookName, value: T): T {
   try {
-    // Bun omits Error.cause, so scan unowned source edges too; owned transcript JSON is frozen.
-    // Accessors run only in the native clone; its unowned result is fully scanned below.
-    if (containsSharedMemory(value, new Set<object>(), true)) {
+    if (process.versions.bun && containsSharedMemory(value, new Set<object>(), true)) {
       throw new TypeError("shared memory cannot be isolated");
     }
     const cloned = structuredClone(value);
-    // Inspect exactly what crosses the boundary, including values produced by getters.
     if (containsSharedMemory(cloned, new Set<object>())) {
       throw new TypeError("shared memory cannot be isolated");
     }
@@ -106,56 +109,97 @@ export function cloneHookIsolationValue<T>(hookName: PluginHookName, value: T): 
   }
 }
 
-/** Copy dispatch envelopes while retaining only payloads sealed by the transcript owner. */
 export function clonePromptHookEvent<T extends { messages: unknown[] }>(
   hookName: PluginHookName,
   event: T,
 ): T {
   try {
-    const shared: Array<{ index: number; key: string; value: object }> = [];
-    const messages = projectModelContextMessages(event.messages);
-    for (let index = 0; index < messages.length; index++) {
-      const message = messages[index];
-      if (!message || typeof message !== "object") {
-        continue;
+    const unowned: unknown[] = [];
+    const positions: Array<{ target: object; key: string }> = [];
+    const freshMetadata = new Set<object>();
+    const isolate = (target: object, key: string, value: unknown, owned = false) => {
+      const kind = typeof value;
+      if (
+        value === null ||
+        (kind !== "object" && kind !== "function" && kind !== "symbol") ||
+        owned
+      ) {
+        return;
       }
-      const prototype = Object.getPrototypeOf(message);
-      // Preserve native cloning for non-record values, including Error.cause.
-      if (prototype !== Object.prototype && prototype !== null) {
-        continue;
+      if (typeof value === "object" && freshMetadata.has(value)) {
+        isolateProperties(value);
+        return;
       }
-      const original = event.messages[index];
-      const ownedMessage =
-        original && typeof original === "object" && isOwnedTranscriptPayload(original)
-          ? original
-          : undefined;
-      const envelope: Record<string, unknown> = { ...message };
-      for (const key of Object.keys(envelope)) {
-        const value = envelope[key];
-        // Entry normalization owns the whole message. Projection can replace metadata,
-        // so only unchanged fields inherit that owner's deep-freeze guarantee.
-        if (
-          value &&
-          typeof value === "object" &&
-          ((ownedMessage && Reflect.get(ownedMessage, key) === value) ||
-            isOwnedTranscriptPayload(value))
-        ) {
-          shared.push({ index, key, value });
-          envelope[key] = undefined;
+      unowned.push(value);
+      positions.push({ target, key });
+    };
+    const isolateProperties = (target: object, skipKey?: string) => {
+      for (const key of Reflect.ownKeys(target)) {
+        if (typeof key === "symbol") {
+          Reflect.deleteProperty(target, key);
+        } else if (key !== skipKey) {
+          isolate(target, key, Reflect.get(target, key));
         }
       }
-      messages[index] = envelope;
+    };
+    const messages = projectModelContextMessages(event.messages, (metadata) => {
+      freshMetadata.add(metadata);
+    });
+    for (let index = 0; index < messages.length; index++) {
+      const message = messages[index];
+      if (message && typeof message === "object") {
+        const prototype = Object.getPrototypeOf(message);
+        if (prototype === Object.prototype || prototype === null) {
+          const original = event.messages[index];
+          const ownedMessage =
+            original && typeof original === "object" && isOwnedTranscriptPayload(original)
+              ? original
+              : undefined;
+          const envelope: Record<string, unknown> = {};
+          for (const key of Object.getOwnPropertyNames(message)) {
+            if (!Object.prototype.propertyIsEnumerable.call(message, key)) {
+              continue;
+            }
+            const value: unknown = Reflect.get(message, key);
+            if (key === "__proto__") {
+              Object.defineProperty(envelope, key, {
+                value,
+                enumerable: true,
+                configurable: true,
+                writable: true,
+              });
+            } else {
+              envelope[key] = value;
+            }
+            isolate(
+              envelope,
+              key,
+              value,
+              value !== null &&
+                typeof value === "object" &&
+                ((ownedMessage !== undefined && Reflect.get(ownedMessage, key) === value) ||
+                  isOwnedTranscriptPayload(value) ||
+                  isDeeplyFrozenPlainData(value)),
+            );
+          }
+          messages[index] = envelope;
+          continue;
+        }
+      }
+      isolate(messages, String(index), message);
     }
-    // Clone the remaining graph with the existing native-value and shared-memory checks.
-    const snapshot = cloneHookIsolationValue(hookName, { ...event, messages });
-    for (const { index, key, value } of shared) {
-      // Each recorded position is an own property of a plain cloned envelope.
-      Object.defineProperty(snapshot.messages[index], key, {
-        value,
-        enumerable: true,
-        configurable: true,
-        writable: true,
-      });
+    const snapshot = { ...event, messages };
+    isolateProperties(snapshot, "messages");
+    if (unowned.length) {
+      const cloned = cloneHookIsolationValue(hookName, unowned);
+      for (const [index, { target, key }] of positions.entries()) {
+        Object.defineProperty(target, key, {
+          value: cloned[index],
+          enumerable: true,
+          configurable: true,
+          writable: true,
+        });
+      }
     }
     return snapshot;
   } catch (cause) {

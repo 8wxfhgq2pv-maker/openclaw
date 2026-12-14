@@ -17,7 +17,6 @@ import { captureMemoryRebuildNotice } from "./memory-rebuild-notice.js";
 import { withMemoryWorkspaceLock } from "./memory-workspace-lock.js";
 import { recordShortTermRecalls } from "./short-term-promotion-record.js";
 
-/** Shared CLI search semantics, independent of transport and terminal rendering. */
 export async function searchMemoryForCli(
   params: MemoryCliSearchParams,
 ): Promise<MemoryCliSearchResult> {
@@ -26,7 +25,9 @@ export async function searchMemoryForCli(
   let readRebuildWarning: () => string | undefined = () => undefined;
   let results: MemorySearchResult[];
   try {
-    readRebuildWarning = captureMemoryRebuildNotice(await readMemorySearchManagerStatus(manager));
+    readRebuildWarning = captureMemoryRebuildNotice(
+      await readMemorySearchManagerStatus(manager, { includeCounts: false }),
+    );
     results = await manager.search(query, {
       maxResults: params.maxResults,
       minScore: params.minScore,
@@ -46,7 +47,7 @@ export async function searchMemoryForCli(
     );
   }
   assertCurrent?.();
-  const status = await readMemorySearchManagerStatus(manager);
+  const status = await readMemorySearchManagerStatus(manager, { includeCounts: false });
   const staleness = resolveMemorySearchStaleness(status, agentId);
   let warning = [staleness?.warning, readRebuildWarning()].filter(Boolean).join(" ");
   const pluginConfig = resolvePluginConfigObject(cfg, "memory-core") ?? {};
@@ -60,7 +61,6 @@ export async function searchMemoryForCli(
         timezone: dreaming.timezone,
       });
     const workspaceDir = status.workspaceDir?.trim();
-    // Cleanup keeps its workspace lease even when the request's mutation authority closes.
     await (
       assertCurrent && workspaceDir
         ? withMemoryWorkspaceLock(workspaceDir, () =>

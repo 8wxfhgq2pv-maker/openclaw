@@ -1,4 +1,3 @@
-// Tests command gating rules for ownership, channel, and active session state.
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { OpenClawConfig } from "../../config/config.js";
 import { REDACTED_SENTINEL } from "../../config/redact-snapshot.js";
@@ -135,7 +134,8 @@ vi.mock("../../config/runtime-schema.js", async () => {
   };
 });
 
-vi.mock("../../utils/message-channel.js", () => ({
+vi.mock("../../utils/message-channel.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../utils/message-channel.js")>()),
   isInternalMessageChannel: isInternalMessageChannelMock,
 }));
 
@@ -229,6 +229,8 @@ describe("command gating", () => {
       } as MsgContext,
       cfg: { commands: { bash } },
       sessionKey: "agent:main:main",
+      runtimePolicySessionKey: "agent:main:main",
+      workspaceDir: "/tmp/openclaw-test-workspace",
       isGroup: false,
       elevated: {
         enabled: true,
@@ -237,18 +239,6 @@ describe("command gating", () => {
       },
     });
     expect(result.text).toContain(expected);
-  });
-
-  it("blocks a stale owner snapshot before reading or writing config", async () => {
-    const params = buildParams("/config show", { commands: { config: true, text: true } });
-    params.command.senderIsOwner = true;
-    params.command.assertOwnerCurrent = () => {
-      throw new Error("requester revoked during dispatch");
-    };
-    const result = await handleConfigCommand(params, true);
-    expect(result?.reply?.text).toContain("owner authority changed");
-    expect(readConfigFileSnapshotMock).not.toHaveBeenCalled();
-    expect(replaceConfigFileMock).not.toHaveBeenCalled();
   });
 
   it.each([

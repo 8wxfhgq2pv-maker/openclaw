@@ -5,12 +5,8 @@ import {
 } from "openclaw/plugin-sdk/media-generation-runtime";
 import { isProviderApiKeyConfiguredAsync } from "openclaw/plugin-sdk/provider-auth";
 import {
-  assertOkOrThrowHttpError,
   createProviderOperationDeadline,
-  createProviderOperationTimeoutError,
   createProviderOperationTimeoutResolver,
-  executeProviderOperationWithRetry,
-  fetchWithTimeoutGuarded,
   pollProviderOperationJson,
   postJsonResponse,
   resolveProviderOperationTimeoutMs,
@@ -44,17 +40,19 @@ type BytePlusTaskResponse = {
   resolution?: unknown;
 };
 
-type BytePlusTaskStatus = "running" | "failed" | "queued" | "succeeded" | "cancelled";
-
-function readBytePlusTaskStatus(payload: BytePlusTaskResponse): BytePlusTaskStatus {
+function isBytePlusTaskComplete(payload: BytePlusTaskResponse): boolean {
   const status = normalizeOptionalString(payload.status);
   switch (status) {
     case "running":
-    case "failed":
     case "queued":
+      return false;
     case "succeeded":
+      return true;
+    case "failed":
     case "cancelled":
-      return status;
+      throw new Error(
+        readBytePlusErrorMessage(payload.error) || "BytePlus video generation failed",
+      );
     case undefined:
       throw new Error("BytePlus video status response missing task status");
     default:
@@ -67,6 +65,15 @@ function readBytePlusErrorMessage(error: unknown): string | undefined {
 }
 
 export function buildBytePlusVideoGenerationProvider(): VideoGenerationProvider {
+  const generateCapabilities = {
+    maxVideos: 1,
+    maxDurationSeconds: 12,
+    supportsAspectRatio: true,
+    supportsResolution: true,
+    supportsAudio: true,
+    supportsWatermark: true,
+  };
+  const { maxVideos, ...imageToVideoCapabilities } = generateCapabilities;
   return {
     id: "byteplus",
     label: "BytePlus",
@@ -79,23 +86,12 @@ export function buildBytePlusVideoGenerationProvider(): VideoGenerationProvider 
         draft: "boolean",
         camera_fixed: "boolean",
       },
-      generate: {
-        maxVideos: 1,
-        maxDurationSeconds: 12,
-        supportsAspectRatio: true,
-        supportsResolution: true,
-        supportsAudio: true,
-        supportsWatermark: true,
-      },
+      generate: generateCapabilities,
       imageToVideo: {
         enabled: true,
-        maxVideos: 1,
+        maxVideos,
         maxInputImages: 1,
-        maxDurationSeconds: 12,
-        supportsAspectRatio: true,
-        supportsResolution: true,
-        supportsAudio: true,
-        supportsWatermark: true,
+        ...imageToVideoCapabilities,
       },
       videoToVideo: {
         enabled: false,
@@ -145,8 +141,6 @@ export function buildBytePlusVideoGenerationProvider(): VideoGenerationProvider 
       if (aspectRatio) {
         body.ratio = aspectRatio;
       }
-      // Seedance API requires lowercase resolution values (e.g. "480p", "720p"); uppercase
-      // variants like "480P" are rejected with InvalidParameter.
       const resolution = normalizeOptionalString(req.resolution)?.toLowerCase();
       if (resolution) {
         body.resolution = resolution;
@@ -168,7 +162,6 @@ export function buildBytePlusVideoGenerationProvider(): VideoGenerationProvider 
         body.watermark = req.watermark;
       }
 
-      // draft=true forces 480p resolution for faster generation.
       const opts = req.providerOptions ?? {};
       const seed = asSafeIntegerInRange(opts.seed, { min: -1, max: BYTEPLUS_SEED_MAX });
       const draft = opts.draft === true;
@@ -219,13 +212,7 @@ export function buildBytePlusVideoGenerationProvider(): VideoGenerationProvider 
         pollIntervalMs: POLL_INTERVAL_MS,
         requestFailedMessage: "BytePlus video status request failed",
         timeoutMessage: `BytePlus video generation task ${taskId} did not finish in time`,
-        isComplete: (payload) => readBytePlusTaskStatus(payload) === "succeeded",
-        getFailureMessage: (payload) => {
-          const status = readBytePlusTaskStatus(payload);
-          return status === "failed" || status === "cancelled"
-            ? readBytePlusErrorMessage(payload.error) || "BytePlus video generation failed"
-            : undefined;
-        },
+        isComplete: isBytePlusTaskComplete,
       });
       const completedContent = completed.content;
       if (completedContent !== undefined && !isRecord(completedContent)) {
@@ -248,38 +235,7 @@ export function buildBytePlusVideoGenerationProvider(): VideoGenerationProvider 
         requestFailedMessage: "BytePlus generated video download failed",
         maxBytes: resolveGeneratedMediaMaxBytes(req.cfg, "video"),
         validateBinaryResponse: true,
-        fetchResponse: ({ deadline: downloadDeadline, timeoutMs }) =>
-          executeProviderOperationWithRetry({
-            provider: "byteplus",
-            stage: "download",
-            operation: async () => {
-              // Result URLs never inherit task credentials or private-network trust.
-              const result = await fetchWithTimeoutGuarded(
-                videoUrl,
-                { method: "GET" },
-                timeoutMs(),
-                fetchFn,
-                {
-                  mode: "strict",
-                  dispatcherPolicy: dispatcherPolicy ?? { mode: "env-proxy" },
-                },
-              );
-              try {
-                await assertOkOrThrowHttpError(
-                  result.response,
-                  "BytePlus generated video download failed",
-                  {
-                    bodyTimeoutMs: timeoutMs,
-                    onBodyTimeout: () => createProviderOperationTimeoutError(downloadDeadline),
-                  },
-                );
-                return result;
-              } catch (error) {
-                await result.release();
-                throw error;
-              }
-            },
-          }),
+        dispatcherPolicy,
       });
       return {
         videos: [video],

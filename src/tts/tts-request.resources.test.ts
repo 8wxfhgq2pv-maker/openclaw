@@ -18,6 +18,7 @@ import {
   useNoBundledPlugins,
   writePlugin,
 } from "../plugins/loader.test-fixtures.js";
+import { cleanupNativeFixture, nativeFixtureEnv } from "../plugins/native-resource.test-support.js";
 import { waitForPluginCacheRetirement } from "../plugins/plugin-cache.js";
 import { clearPluginMetadataLifecycleCaches } from "../plugins/plugin-metadata-lifecycle.js";
 import { withPluginRuntimeRegistryScope } from "../plugins/runtime/gateway-request-scope.js";
@@ -146,24 +147,11 @@ module.exports = { id: ${JSON.stringify(id)}, register(api) {
     state,
     run: (options: Partial<Parameters<typeof synthesize>[0]> = {}) =>
       synthesize({ text: "native speech", cfg, prefsPath, timeoutMs: 12345, ...options }),
-    withEnvironment: (run: () => Promise<void>) =>
-      withEnvAsync(
-        {
-          OPENCLAW_HOME: dir,
-          OPENCLAW_STATE_DIR: dir,
-          OPENCLAW_CONFIG_PATH: path.join(dir, "config.json"),
-        },
-        run,
-      ),
+    withEnvironment: (run: () => Promise<void>) => withEnvAsync(nativeFixtureEnv(dir), run),
     resume,
     cleanup() {
       resume();
-      for (const { database } of connections) {
-        if (database.isOpen) {
-          database.close();
-        }
-      }
-      Reflect.deleteProperty(globalThis, key);
+      cleanupNativeFixture(key, connections);
     },
   };
 }
@@ -273,7 +261,6 @@ describe.each([
   );
 });
 
-// Talk shares the buffered request owner; settlement above covers its separate entry point.
 describe.each([
   ["telephony", textToSpeechTelephony],
   ["buffered speech", synthesizeSpeech],
@@ -537,9 +524,7 @@ module.exports = { id: ${JSON.stringify(id)}, register(api) {
       try {
         await withEnvAsync(
           {
-            OPENCLAW_HOME: dir,
-            OPENCLAW_STATE_DIR: dir,
-            OPENCLAW_CONFIG_PATH: path.join(dir, "config.json"),
+            ...nativeFixtureEnv(dir),
             OPENCLAW_TTS_PREFS: path.join(dir, "prefs.json"),
           },
           () =>
@@ -557,12 +542,7 @@ module.exports = { id: ${JSON.stringify(id)}, register(api) {
           const cleanup = await waitForPluginCacheRetirement();
           expect(cleanup.failures).toEqual([]);
         } finally {
-          for (const { database } of connections) {
-            if (database.isOpen) {
-              database.close();
-            }
-          }
-          Reflect.deleteProperty(globalThis, key);
+          cleanupNativeFixture(key, connections);
         }
       }
     },
@@ -604,7 +584,6 @@ describe("async speech preparation resources", () => {
           overrides: first.directives.overrides,
         });
         expect(synthesis.success).toBe(true);
-        // Ordinary dispatch must restore the handle inside its exact owning plugin.
         expect(state.receivedOverrides[0] === state.connections[0]?.opaque).toBe(true);
         return first;
       });

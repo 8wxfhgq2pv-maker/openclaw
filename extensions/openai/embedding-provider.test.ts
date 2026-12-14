@@ -1,8 +1,8 @@
-// Exercise the provider, shared factory, and guarded HTTP transport together.
 import fs from "node:fs";
 import { createServer, type Server, type ServerResponse } from "node:http";
 import os from "node:os";
 import path from "node:path";
+import { buffer as consumeBuffer } from "node:stream/consumers";
 import { clearRuntimeAuthProfileStoreSnapshots } from "openclaw/plugin-sdk/agent-runtime";
 import {
   createRemoteEmbeddingProvider,
@@ -47,15 +47,12 @@ async function startEmbeddingServer(onRequest = respondWithEmbeddings) {
   const server = createServer((request, response) => {
     void (async () => {
       try {
-        const chunks: Buffer[] = [];
-        for await (const chunk of request) {
-          chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
-        }
+        const bodyBuffer = await consumeBuffer(request);
         const captured: CapturedRequest = {
           url: request.url,
           authorization: request.headers.authorization,
           alias: request.headers["x-alias"],
-          body: JSON.parse(Buffer.concat(chunks).toString("utf8")) as EmbeddingBody,
+          body: JSON.parse(bodyBuffer.toString("utf8")) as EmbeddingBody,
           response,
           closed: false,
         };
@@ -358,7 +355,6 @@ describe("OpenAI embedding provider HTTP contract", () => {
     expect(server.requests[0]).toMatchObject({
       url: "/tenant/v1/embeddings?tenant=beta",
       authorization: "Bearer fixture-openai-key",
-      body: { model: "text-embedding-3-small", input: ["hello"], ...expected },
     });
     expect(server.requests[0]?.body).toEqual({
       model: "text-embedding-3-small",
@@ -469,7 +465,6 @@ describe("OpenAI embedding provider HTTP contract", () => {
         (error: unknown) => ({ error }),
       );
     try {
-      // Both requests must reach HTTP before either response is released.
       await vi.waitFor(() => expect(server.requests).toHaveLength(2));
       const first = server.requests.find((request) => request.body.input[0] === "first");
       const second = server.requests.find((request) => request.body.input[0] === "second");
@@ -520,7 +515,6 @@ describe("OpenAI embedding provider HTTP contract", () => {
                 "openai embeddings failed (model: text-embedding-3-small, batch size: 1) (503): fixture rejected",
             },
           });
-          // Promise.all rejects early; it must not cancel the still-running sibling.
           expect(server.requests[1]?.closed).toBe(false);
         }
         controller.abort(new Error("fixture caller cancellation"));

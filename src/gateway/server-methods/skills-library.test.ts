@@ -1,4 +1,3 @@
-import fs from "node:fs/promises";
 import path from "node:path";
 import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
 import type {
@@ -20,6 +19,7 @@ import {
   addSessionMemberInWorker,
   removeSessionMemberInWorker,
 } from "../../config/sessions/session-sharing-store.async.js";
+import { listDirectoryTreeStrict } from "../../infra/directory-walk.js";
 import * as fsSafe from "../../infra/fs-safe.js";
 import * as libraryBundle from "../../skills/library/bundle.js";
 import { seedSkillLibrarySelection } from "../../skills/library/selection.js";
@@ -133,7 +133,6 @@ describe("skill library retained support files", () => {
       opened.create = async (relativePath, data, options) => {
         creatingImage = relativePath.endsWith("pixel.png");
         try {
-          // Keep the byte/string and streaming overloads intact in this pass-through.
           if (typeof data === "string" || Buffer.isBuffer(data)) {
             await create(relativePath, data, options);
           } else {
@@ -160,9 +159,8 @@ describe("skill library retained support files", () => {
       .toMatchObject({ code: "FORBIDDEN", details: { code: "UPLOADS_DISABLED" } });
     expect(roots).toHaveBeenCalled();
     expect(admissionReached).toBe(true);
-    // A later denial and cleanup must not hide an earlier successful file creation.
     expect(imageCreated).toBe(false);
-    const files = await fs.readdir(root, { recursive: true, withFileTypes: true });
+    const files = (await listDirectoryTreeStrict(root)).map((walkEntry) => walkEntry.dirent);
     expect(files.filter((entry) => entry.isFile() && entry.name === "pixel.png")).toEqual([]);
   });
 
@@ -187,7 +185,7 @@ describe("skill library retained support files", () => {
       .soft(result[2])
       .toMatchObject({ code: "FORBIDDEN", details: { code: "UPLOADS_DISABLED" } });
     expect(staged).toHaveBeenCalledOnce();
-    const files = await fs.readdir(root, { recursive: true, withFileTypes: true });
+    const files = (await listDirectoryTreeStrict(root)).map((walkEntry) => walkEntry.dirent);
     expect(files.filter((entry) => entry.isFile() && entry.name === "pixel.png")).toEqual([]);
   });
 
@@ -451,7 +449,15 @@ describe("session skill library projection and activation", () => {
         expect(respond).toHaveBeenCalledWith(
           outcome === "success",
           outcome === "success" ? expect.objectContaining({ selections: [] }) : undefined,
-          outcome === "success" ? undefined : expect.any(Object),
+          outcome === "success"
+            ? undefined
+            : outcome === "missing session"
+              ? expect.objectContaining({
+                  code: "INVALID_REQUEST",
+                  message: expect.stringContaining("starts with its first message"),
+                  details: { code: "SKILL_LIBRARY_NOT_FOUND" },
+                })
+              : expect.any(Object),
         );
         expect(resolved).toHaveBeenCalledOnce();
         expect(release).toHaveBeenCalledOnce();

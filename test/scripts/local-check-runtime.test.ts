@@ -14,15 +14,9 @@ import {
 } from "../../scripts/lib/local-check-runtime.mts";
 import { resolveTsxImport } from "../../scripts/lib/tsx-cli-shim.mjs";
 import { createScriptTestHarness } from "./test-helpers.js";
+import { writeFixtureFiles as writeFiles } from "./z0632-fixtures.test-support.js";
 
 const { createTempDir } = createScriptTestHarness();
-function writeFiles(root: string, files: Record<string, string>) {
-  for (const [relative, contents] of Object.entries(files)) {
-    const file = path.join(root, relative);
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    fs.writeFileSync(file, contents);
-  }
-}
 const GIB = 1024 ** 3;
 const ROOMY_HOST = { totalMemoryBytes: 128 * GIB, logicalCpuCount: 16 };
 const throttledGoEnv = { GOMAXPROCS: "2", GOGC: "30", GOMEMLIMIT: "3GiB" };
@@ -124,6 +118,30 @@ it("applies tsgo policy for a single CPU", () => {
   expect(result.env.GOMAXPROCS).toBe("1");
 });
 
+it.runIf(resolveTypeCheckTool(process.platform, process.arch, {}) === "tsrs")(
+  "uses the smaller parallel budget only for core tsrs checks",
+  () => {
+    const host = { logicalCpuCount: 12, totalMemoryBytes: 32 * GIB, memoryCapacityBytes: 24 * GIB };
+    const core = "tsconfig.core.json";
+    const policy = (env: NodeJS.ProcessEnv, resources: CheckResources = host, project = core) =>
+      applyLocalTsgoPolicy(["-p", project], env, resources, project === core);
+
+    expect(policy({ CI: "1" }).args).not.toContain("--singleThreaded");
+    for (const result of [
+      policy({}, { ...host, logicalCpuCount: 11 }),
+      policy({}, { ...host, memoryCapacityBytes: 24 * GIB - 1 }),
+      policy({}, { ...host, memoryCapacityBytes: null }),
+      policy({ OPENCLAW_LOCAL_CHECK_MODE: "throttled" }),
+      policy({ OPENCLAW_TYPECHECKER: "tsgo" }),
+      policy({ OPENCLAW_TSGO_PPROF_DIR: ".artifacts/profiles" }),
+      policy({}, host, "tsconfig.ui.json"),
+      applyLocalTsgoPolicy([], {}, host),
+    ]) {
+      expect(result.args).toContain("--singleThreaded");
+    }
+  },
+);
+
 it("sizes compiler workers from unresolved capacity instead of remaining memory", () => {
   const host = {
     logicalCpuCount: 16,
@@ -220,6 +238,7 @@ fs.appendFileSync(process.env.CAPTURE_PATH, JSON.stringify([step, ...Object.valu
   fs.chmodSync(oxlintPath, 0o755);
   const env = makeEnv({
     CAPTURE_PATH: capturePath,
+    OPENCLAW_LINT_TOOL: "oxlint",
     OPENCLAW_OXLINT_SKIP_PREPARE: undefined,
     ...noGoEnv,
   });

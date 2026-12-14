@@ -17,6 +17,7 @@ import {
   resolveSqliteReadScope,
   toDatabaseOptions,
 } from "../../config/sessions/session-accessor.sqlite-scope.js";
+import * as transcriptEvent from "../../config/sessions/session-transcript-event.js";
 import { resolveStateDir } from "../../config/state-dir.js";
 import type { OpenClawConfig } from "../../config/types.openclaw.js";
 import { readConversationDeliveryStateForTest } from "../../gateway/conversation-delivery.test-support.js";
@@ -134,6 +135,10 @@ function inboundReply(
   } as FinalizedRuntimeMsgContext;
 }
 
+function captureReply(setup: Awaited<ReturnType<typeof setupReefConversation>>, id: string) {
+  return capturePendingConversationTurnReply({ cfg: setup.cfg, ctx: inboundReply(setup, id) });
+}
+
 async function registerCapture(
   setup: Awaited<ReturnType<typeof setupReefConversation>>,
   id: string,
@@ -179,10 +184,7 @@ describe("conversation turn capture", () => {
       await entered.promise;
       let capture: Promise<boolean> | undefined;
       try {
-        capture = capturePendingConversationTurnReply({
-          cfg: setup.cfg,
-          ctx: inboundReply(setup, id),
-        });
+        capture = captureReply(setup, id);
         await prepared.promise;
         expect(readConversationDeliveryStateForTest(setup.scope, id)?.status).toBe("sent");
         if (outcome === "cancel") {
@@ -259,9 +261,7 @@ describe("conversation turn capture", () => {
         },
       );
       try {
-        await expect(
-          capturePendingConversationTurnReply({ cfg: setup.cfg, ctx: inboundReply(setup, id) }),
-        ).resolves.toBe(true);
+        await expect(captureReply(setup, id)).resolves.toBe(true);
         if (outcome === "timeout") {
           await expect(pending.wait()).resolves.toBeUndefined();
         } else {
@@ -301,10 +301,7 @@ describe("conversation turn capture", () => {
           return claimReply(...args);
         },
       );
-      const capture = capturePendingConversationTurnReply({
-        cfg: setup.cfg,
-        ctx: inboundReply(setup, id),
-      });
+      const capture = captureReply(setup, id);
       try {
         await correlating.promise;
         const scope = { ...setup.scope, sessionKey: setup.sessionKey };
@@ -342,10 +339,7 @@ describe("conversation turn capture", () => {
       toDatabaseOptions(resolveSqliteReadScope(setup.scope)),
       () => release.promise,
     );
-    const capture = capturePendingConversationTurnReply({
-      cfg: setup.cfg,
-      ctx: inboundReply(setup, id),
-    });
+    const capture = captureReply(setup, id);
     try {
       await setImmediate();
       expect(readConversationDeliveryStateForTest(setup.scope, id)?.status).toBe("queued");
@@ -382,10 +376,7 @@ describe("conversation turn capture", () => {
       vi.useFakeTimers();
       const id = `state-${refused}`;
       const pending = await registerCapture(setup, id);
-      const capture = capturePendingConversationTurnReply({
-        cfg: setup.cfg,
-        ctx: inboundReply(setup, id),
-      });
+      const capture = captureReply(setup, id);
       const refusalEnv = refused === "source" ? sourceEnv : ambientEnv;
       try {
         recordAgentDatabaseAdmissions(
@@ -428,9 +419,7 @@ describe("conversation turn capture", () => {
     const pending = await registerCapture(setup, id);
     pending.markReady();
     try {
-      await expect(
-        capturePendingConversationTurnReply({ cfg: setup.cfg, ctx: inboundReply(setup, id) }),
-      ).resolves.toBe(true);
+      await expect(captureReply(setup, id)).resolves.toBe(true);
       await expect(pending.wait()).resolves.toMatchObject({ messageId: "inbound-admission" });
       expect((await getConversationDeliveryOperation(setup.scope, id))?.status).toBe("replied");
       expect(physical.agentId).toBe("schema-owner");
@@ -474,10 +463,7 @@ describe("conversation turn capture", () => {
     vi.useFakeTimers();
     const id = "replaced-owner-capture";
     const pending = await registerCapture(setup, id);
-    const capture = capturePendingConversationTurnReply({
-      cfg: setup.cfg,
-      ctx: inboundReply(setup, id),
-    });
+    const capture = captureReply(setup, id);
     try {
       await closeOpenClawAgentDatabasesAsync();
       closeOpenClawAgentDatabasesForTest();
@@ -671,39 +657,31 @@ describe("conversation turn capture", () => {
 
   it("completes the durable reply when optional audit persistence throws", async () => {
     const setup = await setupReefConversation();
-    const database = openOpenClawAgentDatabase(
-      toDatabaseOptions(resolveSqliteReadScope(setup.scope)),
-    );
-    database.db.exec(`
-      CREATE TRIGGER refuse_reply_audit BEFORE INSERT ON transcript_events
-      WHEN json_extract(NEW.event_json, '$.customType') = 'openclaw.conversation-turn-reply'
-      BEGIN SELECT RAISE(ABORT, 'audit store unavailable'); END;
-    `);
     const operationId = "turn-audit-failure";
-    const outboundMessageId = "reef-outbound-audit-failure";
-    const pending = await registerCapture(setup, operationId, {
-      outboundMessageId,
-      timeoutMs: 5_000,
-    });
+    const pending = await registerCapture(setup, operationId, { timeoutMs: 5_000 });
     pending.markReady();
-    await expect(
-      capturePendingConversationTurnReply({
-        cfg: setup.cfg,
-        ctx: inboundReply(
-          setup,
-          outboundMessageId,
-          { MessageSidFull: "reef-inbound-audit-failure" },
-          "reply survives audit failure",
-        ),
+    // mock-isolation: Fail only the optional audit append, preserving canonical schema admission.
+    const appendAudit = vi
+      .spyOn(transcriptEvent, "appendPreparedTranscriptEvent")
+      .mockRejectedValueOnce(new Error("audit store unavailable"));
+    await expect(captureReply(setup, operationId)).resolves.toBe(true);
+    expect(appendAudit).toHaveBeenCalledWith(
+      expect.objectContaining({ sessionId: setup.sessionId, sessionKey: setup.sessionKey }),
+      expect.objectContaining({
+        id: `conversation-turn-reply-${operationId}`,
+        customType: "openclaw.conversation-turn-reply",
+        appendMode: "side",
       }),
-    ).resolves.toBe(true);
+      expect.any(Function),
+    );
     const reply = await pending.wait();
-    expect(reply).toMatchObject({ text: "reply survives audit failure" });
+    expect(reply).toMatchObject({ text: "ordinary reply" });
     expect(reply).not.toHaveProperty("transcriptArtifactId");
     expect(await getConversationDeliveryOperation(setup.scope, operationId)).toMatchObject({
       status: "replied",
-      reply: { text: "reply survives audit failure" },
+      reply: { text: "ordinary reply" },
     });
+    expect(appendAudit).toHaveBeenCalledOnce();
   });
 
   it("does not make an ordinary post-restart reply replayable inline", async () => {

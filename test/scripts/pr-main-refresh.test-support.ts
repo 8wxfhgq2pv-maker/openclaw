@@ -1,5 +1,6 @@
 import { spawnSync } from "node:child_process";
 import {
+  appendFileSync,
   chmodSync,
   constants as fsConstants,
   cpSync,
@@ -94,6 +95,10 @@ function createMainRefreshTemplate(directory: string, perWorktreeConfig: boolean
   git(root, "init", "-b", "main", canonical);
   configureRepository(canonical, perWorktreeConfig);
   copyPrWrapperSources(canonical);
+  const provisionSource = process.env.OPENCLAW_PR_BOOTSTRAP_PROVISION_SOURCE;
+  if (process.env.OPENCLAW_PR_BOOTSTRAP_MEASURE && provisionSource) {
+    cpSync(provisionSource, join(canonical, "scripts/pr-lib"), { recursive: true });
+  }
   cpSync(join(process.cwd(), ".github", "workflows"), join(canonical, ".github", "workflows"), {
     recursive: true,
   });
@@ -181,15 +186,14 @@ export function createMainRefreshFixture(
     // The wrapper's process-group runner executes canonical scripts/pr directly.
     copyTreeCloseOnExec(template.canonical, canonical);
   }
+  const repository = {
+    id: "fixture-repo",
+    nameWithOwner: "fixture/repo",
+    url: "https://github.com/fixture/repo",
+  };
   git(canonical, "remote", "set-url", "origin", origin);
-  git(canonical, "config", `url.${origin}.insteadOf`, "https://github.com/fixture/repo");
-  git(
-    canonical,
-    "config",
-    "--add",
-    `url.${origin}.insteadOf`,
-    "https://github.com/fixture/repo.git",
-  );
+  git(canonical, "config", `url.${origin}.insteadOf`, repository.url);
+  git(canonical, "config", "--add", `url.${origin}.insteadOf`, `${repository.url}.git`);
   linkPrWrapperDependencies(canonical);
   const local = join(worktree, ".local");
   const metadata = {
@@ -209,15 +213,10 @@ export function createMainRefreshFixture(
     author: { login: "fixture" },
     baseRefName: "main",
     baseRefOid: main,
-    baseRepository: {
-      id: "fixture-repo",
-      databaseId: 123,
-      nameWithOwner: "fixture/repo",
-      url: "https://github.com/fixture/repo",
-    },
+    baseRepository: { ...repository, databaseId: 123 },
     headRefName: "topic",
     headRefOid: head,
-    headRepository: { name: "repo", nameWithOwner: "fixture/repo", url: origin },
+    headRepository: { ...repository, name: "repo" },
     headRepositoryOwner: { login: "fixture", is_bot: false },
     changedFiles: 1,
     additions: 1,
@@ -230,7 +229,7 @@ export function createMainRefreshFixture(
     mkdirSync(local);
     writeFiles(local, {
       "pr-meta.json": JSON.stringify(metadata),
-      "pr-meta.env": `PR_NUMBER=42\nPR_URL=https://example.invalid/pr/42\nPR_AUTHOR=fixture\nPR_BASE=main\nPR_HEAD=topic\nPR_HEAD_SHA=${head}\nPR_HEAD_REPO_URL=${origin}\n`,
+      "pr-meta.env": `PR_NUMBER=42\nPR_URL=https://example.invalid/pr/42\nPR_AUTHOR=fixture\nPR_BASE=main\nPR_HEAD=topic\nPR_HEAD_SHA=${head}\nPR_HEAD_REPO_URL=${metadata.headRepository.url}\n`,
       "review-mode.env": "REVIEW_MODE=pr\n",
       "review.md": [
         `Review artifact for PR #42 at ${head}`,
@@ -412,7 +411,7 @@ case "$*" in 'branch --force --no-track '*) instrument=true ;; esac
 for arg in "$@"; do
   case "$arg" in
     fetch|checkout|push|--no-lazy-fetch) instrument=true ;;
-    merge-base|diff|update-ref) decision=true ;;
+    merge-base|diff|update-ref|cat-file) decision=true ;;
   esac
 done
 if [ "$instrument" = true ]; then
@@ -638,7 +637,7 @@ if (args[0] === 'pr' && args[1] === 'view') {
       mergeable: control.metadata.mergeable === 'MERGEABLE' ? true : control.metadata.mergeable === 'CONFLICTING' ? false : null,
       mergeable_state: control.metadata.mergeStateStatus.toLowerCase(),
       head: { sha: control.metadata.headRefOid, ref: control.metadata.headRefName, repo: {
-        id: 123, full_name: control.metadata.headRepository.nameWithOwner,
+        id: 123, node_id: control.metadata.headRepository.id, full_name: control.metadata.headRepository.nameWithOwner,
         name: control.metadata.headRepository.name, html_url: control.metadata.headRepository.url,
         owner: control.metadata.headRepositoryOwner,
       } },
@@ -655,8 +654,16 @@ if (args[0] === 'pr' && args[1] === 'view') {
       name, run_id: 1, run_attempt: 1, status: 'queued', conclusion: null,
       runner_id: null, steps: [],
     })) };
-  } else if (endpoint === 'repos/fixture/repo/actions/runs/1') {
-    value = { run_attempt: 1, status: 'in_progress', conclusion: null };
+  } else if (['repos/fixture/repo/actions/runs/1', 'repos/openclaw/openclaw/actions/runs/1'].includes(endpoint)) {
+    if (control.moveAtCi) {
+      runGit(['-C', origin, 'update-ref', 'refs/heads/main', movedMain]);
+    }
+    event({ kind: 'ci-completed' });
+    value = {
+      id: 1, head_sha: control.metadata.headRefOid, run_attempt: 1,
+      status: control.hostedCi === 'scheduled' ? 'completed' : 'in_progress',
+      conclusion: control.hostedCi === 'scheduled' ? 'success' : null,
+    };
   } else if (/^repos\\/(fixture\\/repo|openclaw\\/openclaw)\\/actions\\/runs\\?/.test(endpoint)) {
     if (control.remoteOnlyBase && !control.remoteOnlyBaseMoved) {
       runGit(['-C', origin, 'update-ref', 'refs/heads/main', control.remoteOnlyBase]);
@@ -816,11 +823,56 @@ console.log(args.slice(2).join('\\n'));
     },
     run(command: string | string[], bash = "bash", from = canonical) {
       const args = typeof command === "string" ? [command, "42"] : command;
-      return spawnSync(bash, [join(from, "scripts", "pr"), ...args], {
+      const measure = process.env.OPENCLAW_PR_BOOTSTRAP_MEASURE;
+      const trace =
+        measure && process.env.OPENCLAW_PR_BOOTSTRAP_TRACE === "1"
+          ? `${measure}.git.jsonl`
+          : undefined;
+      if (trace) {
+        writeFileSync(trace, "");
+      }
+      const started = performance.now();
+      const profile = measure && process.env.OPENCLAW_PR_BOOTSTRAP_PROFILE;
+      const result = spawnSync(bash, [join(from, "scripts", "pr"), ...args], {
         cwd: from,
-        env,
+        env:
+          trace || profile
+            ? {
+                ...env,
+                ...(trace ? { GIT_TRACE2_EVENT: trace } : {}),
+                ...(profile
+                  ? { NODE_OPTIONS: `--import=${pathToFileURL(profile).href} ${env.NODE_OPTIONS}` }
+                  : {}),
+              }
+            : env,
         encoding: "utf8",
       });
+      const milliseconds = performance.now() - started;
+      if (measure) {
+        const commands: Record<string, number> = {};
+        if (trace) {
+          const events = readFileSync(trace, "utf8")
+            .trim()
+            .split("\n")
+            .filter(Boolean)
+            .map((line) => JSON.parse(line) as { event: string; name?: string });
+          for (const event of events) {
+            if (event.event === "cmd_name" && event.name) {
+              commands[event.name] = (commands[event.name] ?? 0) + 1;
+            }
+          }
+        }
+        appendFileSync(
+          measure,
+          JSON.stringify({
+            args,
+            milliseconds,
+            status: result.status,
+            commands,
+          }) + "\n",
+        );
+      }
+      return result;
     },
     shell(command: string, shellOptions: { supervised?: boolean } = {}) {
       // Sourced helpers bypass the entrypoint's Darwin heredoc protection.

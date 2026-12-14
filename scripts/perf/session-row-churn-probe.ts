@@ -1,11 +1,13 @@
 import { performance } from "node:perf_hooks";
 import { isDeepStrictEqual } from "node:util";
 import type { SessionEntry } from "../../src/config/sessions/types.js";
+import { getSessionRowSelectionMetrics } from "../../src/infra/gateway-work-metrics.js";
 
 type Task = {
   calls: number;
   inclusiveMs: number;
   cpuMs: number;
+  maxCpuMs: number;
   durations: number[];
   exclusiveMs: number;
   maxSegmentMs: number;
@@ -23,6 +25,7 @@ let consume: number | undefined;
 let frame: Frame | undefined;
 let window = "startup";
 let detailed = false;
+let materializationStart = getSessionRowSelectionMetrics().materialization;
 let search = {
   executions: 0,
   matches: 0,
@@ -58,6 +61,7 @@ const bucket = (label: string) => {
       calls: 0,
       inclusiveMs: 0,
       cpuMs: 0,
+      maxCpuMs: 0,
       durations: [],
       exclusiveMs: 0,
       maxSegmentMs: 0,
@@ -101,7 +105,9 @@ export function r2Task<T>(name: string, run: () => T, phase?: string): T {
     const task = bucket(current.label);
     task.calls++;
     task.inclusiveMs += end - at;
-    task.cpuMs += (cpu.user + cpu.system) / 1000;
+    const cpuMs = (cpu.user + cpu.system) / 1000;
+    task.cpuMs += cpuMs;
+    task.maxCpuMs = Math.max(task.maxCpuMs, cpuMs);
     task.durations.push(end - at);
     frame = parent;
     if (parent) {
@@ -270,6 +276,7 @@ export function r2Materialized(
   }
 }
 function snapshot() {
+  const current = getSessionRowSelectionMetrics().materialization;
   return {
     window,
     search: structuredClone(search),
@@ -290,10 +297,29 @@ function snapshot() {
       readObjectPairs: [...presentation.reads.values()].reduce((n, ids) => n + ids.size, 0),
     },
     materialization: structuredClone(materialization),
+    materializationWork: {
+      created: current.created - materializationStart.created,
+      reused: current.reused - materializationStart.reused,
+      rebuilt: current.rebuilt - materializationStart.rebuilt,
+      skipped: current.skipped - materializationStart.skipped,
+      deepComparisons: current.deepComparisons - materializationStart.deepComparisons,
+      sampledFirstDifferences: Object.fromEntries(
+        Object.entries(current.sampledFirstDifferences)
+          .map(([field, count]) => [
+            field,
+            count - (materializationStart.sampledFirstDifferences[field] ?? 0),
+          ])
+          .filter(([, count]) => count !== 0),
+      ),
+    },
   };
 }
-Reflect.set(globalThis, "sessionRowChurnProbe", {
+export const sessionRowChurnProbe = {
+  count(name: string) {
+    bucket(name).calls++;
+  },
   begin(label: string, detail = false) {
+    materializationStart = getSessionRowSelectionMetrics().materialization;
     detailed = detail;
     window = label;
     tasks.clear();
@@ -339,4 +365,5 @@ Reflect.set(globalThis, "sessionRowChurnProbe", {
     }
     return { aliveReturnedObjects: alive, weakReferences: returnedRefs.size };
   },
-});
+};
+Reflect.set(globalThis, "sessionRowChurnProbe", sessionRowChurnProbe);

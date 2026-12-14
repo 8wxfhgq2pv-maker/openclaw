@@ -52,9 +52,9 @@ function sparseGuard(
   });
 }
 
-it("selects the compiler from the supplied environment instead of the ambient environment", () => {
+it("selects the compiler from the supplied environment instead of the ambient environment", async () => {
   vi.stubEnv("OPENCLAW_TYPECHECKER", "invalid-ambient-compiler");
-  const command = prepareTsgoCommand(["--version"], {
+  const command = await prepareTsgoCommand(["--version"], {
     ...process.env,
     OPENCLAW_TYPECHECKER: "tsgo",
   });
@@ -344,12 +344,12 @@ child.once("message", () => process.exit(0));
       }
     });
 
-    expect(result.status).toBe(1);
+    expect(result.status).toBe(124);
     expect(result.stderr).toContain("killed the tsgo process tree");
     expect(result.stdout).not.toContain("[ci-static:tsgo:");
     expect(observedBeforeReap.pid).toBeDefined();
     expect(observedBeforeReap.error).toMatchObject({ code: "ESRCH" });
-    expect(result.stderr.trim().split("\n").at(-1)).toBe("[tsgo] FAILED (exit 1)");
+    expect(result.stderr.trim().split("\n").at(-1)).toBe("[tsgo] FAILED (exit 124)");
   }, 30_000);
 
   it.for(["wrapper", "spawn"])(
@@ -666,9 +666,21 @@ process.exitCode = result.status ?? 1;
     expect(fs.lstatSync(modules, { throwIfNoEntry: false })).toBeUndefined();
   }, 30_000);
 
+  it("shows core config without loading omitted package sources", () => {
+    const { primary } = createLinkedCheckoutFixture();
+    fs.rmSync(path.join(primary, "packages"), { recursive: true, force: true });
+    write(primary, "tsconfig.core.json", JSON.stringify({ files: ["entry.ts"] }));
+    write(primary, "entry.ts", "export {};\n");
+    const result = runTsgoEntry(primary, ["-p", "tsconfig.core.json", "--showConfig"], {
+      env: { ...process.env, OPENCLAW_TYPECHECKER: "tsgo", OPENCLAW_CI_STATIC_EVIDENCE: "0" },
+    });
+    expect(result.stdout).toContain("entry.ts");
+  }, 30_000);
+
   it("visibly skips a missing sparse project through its own wrapper before creating dependencies or outputs", () => {
     const { root, git } = createLinkedCheckoutFixture();
     git(["config", "core.sparseCheckout", "true"]);
+    fs.rmSync(path.join(root, "packages"), { recursive: true, force: true });
     const result = runTsgoEntry(
       root,
       [

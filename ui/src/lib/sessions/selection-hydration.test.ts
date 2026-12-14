@@ -8,6 +8,7 @@ import {
   createAgentSelectionCapability,
   selectApplicationSession,
 } from "../../app/agent-selection.ts";
+import { makeBootRoster } from "../../app/bootstrap.test-support.ts";
 import { createConnectionBootstrapCoordinator } from "../../app/connection-bootstrap.ts";
 import { createTestGatewayClient } from "../../test-helpers/gateway-client.ts";
 import { sessionRequest } from "./hydration-family.test-support.ts";
@@ -85,41 +86,34 @@ describe("session selection hydration", () => {
       const result = (agentId: string, ts: number) =>
         sessionsResult([row(`agent:${agentId}:main`, ts)], ts);
       const reads: string[] = [];
-      const client = createTestGatewayClient(async (method, params) => {
-        if (method === "sessions.subscribe") {
-          if (++subscriptions === 1 && recover) {
-            return subscription.promise;
-          }
-          return { subscribed: true };
-        }
-        if (method !== "sessions.list") {
-          throw new Error(`Unexpected request: ${method}`);
-        }
-        const agentId = requireRecord(params, "sessions.list params").agentId;
-        if (typeof agentId !== "string") {
-          throw new Error("Session query has no agent owner");
-        }
-        reads.push(agentId);
-        return agentId === "writer" ? writer.promise : result(agentId, reads.length);
-      });
+      const client = createTestGatewayClient(
+        sessionRequest({
+          "sessions.subscribe": () =>
+            ++subscriptions === 1 && recover ? subscription.promise : { subscribed: true },
+          "sessions.list": (params) => {
+            const agentId = requireRecord(params, "sessions.list params").agentId;
+            if (typeof agentId !== "string") {
+              throw new Error("Session query has no agent owner");
+            }
+            reads.push(agentId);
+            return agentId === "writer" ? writer.promise : result(agentId, reads.length);
+          },
+        }),
+      );
       const { gateway, publish, emitEvent } = createGatewayHarness(client);
       const selection = createAgentSelectionCapability(
         { ...gateway, connection: { gatewayUrl: "ws://gateway.example.test" } },
         {
           state: {
-            agentsList: {
-              defaultId: "main",
-              mainKey: "main",
-              scope: "per-sender",
+            agentsList: makeBootRoster({
               agents: ["main", "writer", "research"].map((id) => ({ id })),
-            },
+            }),
           },
           subscribe: () => () => undefined,
         },
       );
       const coordinator = createConnectionBootstrapCoordinator();
       coordinator.synchronize({ client, connected: true });
-      // Roster/default reconciliation publishes selection without a new user intent.
       const automaticSelection = {
         get state() {
           return selection.state;
@@ -232,7 +226,6 @@ describe("session selection hydration", () => {
       await vi.advanceTimersByTimeAsync(0);
       expect(sessions.state.result?.sessions[0]?.lastMessagePreview).toBe(main.lastMessagePreview);
 
-      // The normal chat query omits preview enrichment; replacements keep that query.
       await sessions.refresh({ agentId: "main", force: true });
       expect(sessions.state.result?.sessions[0]).toMatchObject({
         derivedTitle: main.derivedTitle,

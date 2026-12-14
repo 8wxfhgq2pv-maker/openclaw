@@ -190,7 +190,6 @@ describe.each([false, true])("task telemetry evidence with codeMode=%s", (codeMo
     });
   });
 
-  // Common task assertions need one mode; correlation and ordering use both adapters.
   const faults: Fault[] = codeMode
     ? ["unmatched", "failed", "tied-parallel"]
     : ["reordered", "unmatched", "fake", "tied-parallel", "early-result", "early-artifact"];
@@ -199,26 +198,21 @@ describe.each([false, true])("task telemetry evidence with codeMode=%s", (codeMo
     await expect(result).rejects.toThrow(/task|artifact|claim/);
     if (fault === "tied-parallel") {
       const error = await result.catch((failure: unknown) => failure);
-      expect(error).toBeInstanceOf(Error);
       const message = String(error);
       expect(message).toContain('{"inbound":');
       const evidence = JSON.parse(message.slice(message.indexOf('{"inbound":')));
-      expect(evidence).toEqual({
+      expect(evidence).toMatchObject({
         inbound: expect.any(Number),
         outbound: expect.any(Number),
-        logical: ["read", "read", "write"].map((toolName) => ({
-          toolName,
-          startedAt: expect.any(Number),
-          timestamp: expect.any(Number),
-          startAfterIndex: expect.any(Number),
-          resultIndex: expect.any(Number),
-          completed: true,
-          successful: true,
-        })),
       });
-      expect(message).not.toContain(paths.ledger);
-      expect(message).not.toContain(paths.note);
-      expect(message).not.toContain(paths.artifact);
+      expect(evidence.logical.map((activity: { toolName: string }) => activity.toolName)).toEqual([
+        "read",
+        "read",
+        "write",
+      ]);
+      for (const file of Object.values(paths)) {
+        expect(message).not.toContain(file);
+      }
     }
   });
 });

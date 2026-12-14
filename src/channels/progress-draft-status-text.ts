@@ -27,8 +27,6 @@ function normalizeReasoningProgressLine(text: string): string {
 
 function readReasoningProgressTextOutsideCode(text: string): string | undefined {
   if (isPartialReasoningProgressTagPrefix(text)) {
-    // Hold partial tags until more bytes arrive; otherwise a streaming "<thi"
-    // fragment can flash as user-visible progress.
     return undefined;
   }
   let codeRegions: CodeRegion[] | undefined;
@@ -37,10 +35,8 @@ function readReasoningProgressTextOutsideCode(text: string): string | undefined 
   let cursor = 0;
   const chunks: string[] = [];
   for (const match of text.matchAll(REASONING_PROGRESS_TAG_RE)) {
-    const offset = match.index ?? 0;
+    const offset = match.index;
     if (isInsideCode(offset, (codeRegions ??= findCodeRegions(text)))) {
-      // Preserve code examples that mention reasoning tags; only actual model
-      // wrapper tags outside code delimit private reasoning progress.
       continue;
     }
     hasTags = true;
@@ -142,8 +138,6 @@ function mergeReasoningProgressText(
     REASONING_PROGRESS_HEADING_RE.test(incoming) ||
     (normalizedCurrent && normalizedIncoming.startsWith(normalizedCurrent))
   ) {
-    // Snapshot-style providers resend the full reasoning text. Replace the
-    // buffer instead of duplicating the already-seen prefix.
     return incoming;
   }
   return `${current}${incoming}`;
@@ -160,18 +154,12 @@ function shouldAppendEmptyReasoningProgressDelta(current: string, incoming: stri
 function hasReasoningProgressTagOutsideCode(text: string): boolean {
   let codeRegions: CodeRegion[] | undefined;
   for (const match of text.matchAll(REASONING_PROGRESS_TAG_RE)) {
-    if (!isInsideCode(match.index ?? 0, (codeRegions ??= findCodeRegions(text)))) {
+    if (!isInsideCode(match.index, (codeRegions ??= findCodeRegions(text)))) {
       return true;
     }
   }
   return false;
 }
-/**
- * Commentary line identity. An explicit item id owns its line. Without one,
- * providers stream cumulative snapshots ("Checking" → "Checking the
- * workspace"), so a snapshot that continues the open line reuses its id and
- * updates in place; anything else starts a new line.
- */
 export function resolveCommentaryLineId(commentary: {
   itemId?: string;
   normalized: string;
@@ -183,8 +171,6 @@ export function resolveCommentaryLineId(commentary: {
     return `commentary:${commentary.itemId}`;
   }
   if (!commentary.normalized) {
-    // Sanitized to nothing (directive-only): no line to address, so
-    // it cannot retract the open one. Only an explicit itemId clears a line.
     return "";
   }
   const continuesOpenLine =

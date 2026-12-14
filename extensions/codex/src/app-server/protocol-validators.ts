@@ -26,6 +26,7 @@ import {
   type CodexThreadStartResponse,
   type CodexTurnCompletedNotification,
   type CodexTurnStartResponse,
+  type CodexUserInput,
 } from "./protocol.js";
 
 export function readSupervisionResponseThreadId(value: unknown): unknown {
@@ -119,11 +120,9 @@ export class CodexThreadDirectInputError extends Error {
   }
 }
 
-/** Native V2 children allow observation, but only their parent may supply turn input. */
 export function assertCodexThreadAcceptsDirectInput(
   thread: Pick<CodexThread, "id" | "canAcceptDirectInput">,
 ): void {
-  // Unloaded threads report null; only an explicit native refusal is conclusive.
   if (thread.canAcceptDirectInput === false) {
     throw new CodexThreadDirectInputError(thread.id);
   }
@@ -133,10 +132,9 @@ export function assertCodexTurnStartResponse(value: unknown): CodexTurnStartResp
   return assertCodexShape(validateTurnStartResponse, value, "turn/start response");
 }
 
-/** Prompt echoes and attested managed-hook continuations cannot admit native capabilities. */
 export function assertCodexPassiveTurnItems(
   items: readonly CodexThreadItem[],
-  prompt: string,
+  submittedInput: readonly CodexUserInput[],
   taskLabel: string,
   options: { allowManagedHookPrompts?: boolean } = {},
 ): void {
@@ -162,12 +160,18 @@ export function assertCodexPassiveTurnItems(
     }
     if (item.type === "userMessage" && !promptEchoSeen) {
       const content = Array.isArray(item.content) ? item.content : [];
-      const input = content[0];
       if (
-        content.length === 1 &&
-        isJsonObject(input) &&
-        input.type === "text" &&
-        input.text === prompt
+        submittedInput.length > 0 &&
+        content.length === submittedInput.length &&
+        submittedInput.every((expected, index) => {
+          const echoed = content[index];
+          return (
+            expected.type === "text" &&
+            isJsonObject(echoed) &&
+            echoed.type === "text" &&
+            echoed.text === expected.text
+          );
+        })
       ) {
         promptEchoSeen = true;
         continue;
@@ -195,11 +199,9 @@ function readCodexTurnCompletedNotification(
   value: unknown,
 ): CodexTurnCompletedNotification | undefined {
   const notification = readCodexShape(validateTurnCompletedNotification, value);
-  // Turn is shared with turn/start, but only terminal states belong in this notification.
   return notification?.turn.status === "inProgress" ? undefined : notification;
 }
 
-/** Normalize the native terminal snapshot once before receipt and queued projection fan-out. */
 export function prepareCodexServerNotification(
   notification: CodexServerNotification,
   scope = readCodexNotificationScope(notification.params),

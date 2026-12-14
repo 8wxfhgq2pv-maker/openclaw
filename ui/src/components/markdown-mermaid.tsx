@@ -18,6 +18,7 @@ import {
 import { pruneMapToMaxSize } from "../../../src/infra/map-size.ts";
 import { registerCodeBlocksEnglish } from "../i18n/locales/en-code-blocks.ts";
 import { copyToClipboard } from "../lib/clipboard.ts";
+import { observeDocumentRootAttributes } from "../lib/reactive/document-root-attributes.ts";
 import { t, registerEnglishCatalog } from "../lib/reactive/i18n.ts";
 import { defineSolidBridge, type SolidBridgeElement } from "../lib/solid-bridge.ts";
 import { resolveThemeColor } from "../lib/theme-color.ts";
@@ -107,7 +108,6 @@ function MermaidContent(props: MermaidProps, host: MermaidElement) {
       revoke();
       setValue(undefined);
     }
-    // Source replacement retires its URL even while the next layout is pending.
     onCleanup(revoke);
     return {
       value,
@@ -116,8 +116,6 @@ function MermaidContent(props: MermaidProps, host: MermaidElement) {
         revoke();
         key = result.key;
         allocatedUrl = URL.createObjectURL(new Blob([result.svg], { type: "image/svg+xml" }));
-        // Mermaid owns accTitle/accDescr parsing. Read only its sanitized SVG's
-        // root metadata as text; never mount the SVG or interpret source as HTML.
         const root = new DOMParser().parseFromString(result.svg, "image/svg+xml").documentElement;
         const metadata = (name: string) =>
           [...root.children].find((child) => child.localName === name)?.textContent?.trim() ?? "";
@@ -160,14 +158,14 @@ function MermaidContent(props: MermaidProps, host: MermaidElement) {
   });
 
   onSettled(() => {
-    const themeObserver = new MutationObserver(() => setThemeRevision((value) => value + 1));
-    themeObserver.observe(document.documentElement, {
-      attributes: true,
-      attributeFilter: ["data-theme", "data-theme-mode", "style"],
-    });
+    const stopTheme = observeDocumentRootAttributes(
+      document,
+      ["data-theme", "data-theme-mode", "style"],
+      () => setThemeRevision((value) => value + 1),
+    );
     return () => {
       disposed = true;
-      themeObserver.disconnect();
+      stopTheme();
       copyAttempt += 1;
     };
   });
@@ -220,7 +218,6 @@ function MermaidContent(props: MermaidProps, host: MermaidElement) {
                 }
                 aria-describedby={imageDescription() ? descriptionId : undefined}
                 aria-haspopup="dialog"
-                title={t("chat.mermaid.expand")}
                 onClick={() => setExpanded(true)}
               >
                 <img
@@ -356,7 +353,6 @@ export function mountMermaidBlocks(root: Element): boolean {
     ? [root]
     : root.querySelectorAll(".markdown-mermaid");
   for (const block of blocks) {
-    // The mounted light-DOM component can itself show source or an error.
     if (block.querySelector("openclaw-mermaid")) {
       continue;
     }

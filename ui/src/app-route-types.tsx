@@ -10,7 +10,6 @@ export type SolidRouteProps<Data = unknown> = {
 
 type ForwardedRouteProps<Data> = { routeData: Data | undefined; loaderPending: boolean };
 
-/** Keep simple page renderers behind their route's existing lazy boundary. */
 export function defineSolidPage<Id extends RouteId, Context = unknown, Data = unknown>(
   id: Id,
   load: () => Promise<Component<ForwardedRouteProps<Data>>>,

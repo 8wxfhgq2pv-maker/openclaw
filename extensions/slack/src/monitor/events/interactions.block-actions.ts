@@ -13,6 +13,7 @@ import {
   resolvePluginConversationBindingApproval,
 } from "openclaw/plugin-sdk/conversation-runtime";
 import { isApprovalNotFoundError } from "openclaw/plugin-sdk/error-runtime";
+import { agentControlText } from "openclaw/plugin-sdk/interactive-runtime";
 import { normalizeOptionalString } from "openclaw/plugin-sdk/string-coerce-runtime";
 import {
   decodeSlackApprovalAction,
@@ -39,12 +40,15 @@ import {
 import { resolveSlackChannelConfig } from "../channel-config.js";
 import type { SlackMonitorContext } from "../context.js";
 import { resolveSlackDeferredActionTarget } from "../deferred-action-routing.js";
-import { resolveSlackMonitorEventScope } from "../event-scope.js";
+import { resolveSlackInteractionEventScope } from "../event-scope.js";
+import { resolveSlackSenderAuthentication } from "../ingress.js";
+import type { SlackMessageHandler } from "../message-handler.js";
 import { escapeSlackMrkdwn } from "../mrkdwn.js";
 import {
   captureSlackInteractionEventRoute,
   enqueueSlackInteractionEvent,
 } from "./interaction-event.js";
+import { deliverSlackAgentButtonTap } from "./interactions.agent-button.js";
 import { resolveSlackPluginApprovalSender } from "./interactions.approval-sender.js";
 import {
   buildSlackPluginInteractionData,
@@ -76,10 +80,9 @@ async function respondEphemeral(
     await respond({
       text,
       response_type: "ephemeral",
+      replace_original: false,
     });
-  } catch {
-    // Best-effort feedback only.
-  }
+  } catch {}
 }
 
 async function updateSlackInteractionMessage(
@@ -122,33 +125,30 @@ function removeSlackApprovalControls(blocks: unknown[]): (Block | KnownBlock)[] 
   });
 }
 
-async function authorizeSlackBlockAction(params: SlackBlockActionContext): Promise<
-  | {
-      allowed: true;
-      channelType?: "im" | "mpim" | "channel" | "group";
-    }
-  | { allowed: false }
-> {
+type SlackBlockActionAuthorization = {
+  allowed: boolean;
+  channelType?: "im" | "mpim" | "channel" | "group";
+  channelName?: string;
+};
+
+async function authorizeSlackBlockAction(
+  params: SlackBlockActionContext,
+): Promise<SlackBlockActionAuthorization> {
   const auth = await authorizeSlackSystemEventSender({
     ctx: params.ctx,
     eventScope: params.eventScope,
     senderId: params.parsed.userId,
     channelId: params.parsed.channelId,
     channelType: params.parsed.channelId ? undefined : "im",
-    // Block action sender identity is verified by Slack's request signing.
-    // Pass the Slack-verified userId as expectedSenderId to satisfy the
-    // mandatory actor-binding requirement for interactive events.
     expectedSenderId: params.parsed.userId,
     interactiveEvent: true,
   });
-  if (auth.allowed) {
-    return auth;
+  if (!auth.allowed) {
+    params.ctx.runtime.log?.(
+      `slack:interaction drop action=${params.parsed.actionId} user=${params.parsed.userId} channel=${params.parsed.channelId ?? "unknown"} reason=${auth.reason ?? "unauthorized"}`,
+    );
   }
-  params.ctx.runtime.log?.(
-    `slack:interaction drop action=${params.parsed.actionId} user=${params.parsed.userId} channel=${params.parsed.channelId ?? "unknown"} reason=${auth.reason ?? "unauthorized"}`,
-  );
-  await respondEphemeral(params.respond, "You are not authorized to use this control.");
-  return { allowed: false };
+  return auth;
 }
 
 async function handleSlackPluginBindingApproval(
@@ -168,9 +168,7 @@ async function handleSlackPluginBindingApproval(
       text: params.parsed.typedBody.message?.text ?? "",
       blocks: [],
     });
-  } catch {
-    // Best-effort cleanup only; continue with follow-up feedback.
-  }
+  } catch {}
   await respondEphemeral(params.respond, buildPluginBindingResolvedText(resolved));
   return true;
 }
@@ -250,9 +248,7 @@ async function handleSlackApprovalInteraction(
             return true;
           },
         );
-      } catch {
-        // Best-effort terminal presentation only; canonical Gateway state already won.
-      }
+      } catch {}
     }
     if (!terminalized || !result.applied) {
       await respondEphemeral(
@@ -266,10 +262,11 @@ async function handleSlackApprovalInteraction(
     params.ctx.runtime.log?.(
       `slack:interaction approval resolve failed id=${params.approval.approvalId}: ${String(error)}`,
     );
-    // The clicker must see an outcome: pruned/expired records and gateway
-    // outages otherwise ack the click silently (Discord's sibling responds).
     if (isApprovalNotFoundError(error)) {
-      await respondEphemeral(params.respond, "This approval is no longer pending.");
+      await respondEphemeral(
+        params.respond,
+        "OpenClaw couldn't apply this decision. Open the Control UI to see pending approvals.",
+      );
       return true;
     }
     await respondEphemeral(
@@ -329,9 +326,7 @@ async function handleSlackLegacyApprovalInteraction(
           text: params.parsed.typedBody.message?.text ?? "",
           blocks: [],
         });
-      } catch {
-        // Best-effort cleanup only for historical command-backed controls.
-      }
+      } catch {}
       return true;
     } catch (error) {
       if (index + 1 < resolveMethods.length && isApprovalNotFoundError(error)) {
@@ -460,33 +455,21 @@ async function updateSlackLegacyBlockAction(params: SlackBlockActionContext): Pr
 
 export function registerSlackBlockActionHandler(params: {
   ctx: SlackMonitorContext;
+  handleSlackMessage: SlackMessageHandler;
   trackEvent?: () => void;
 }): void {
   params.ctx.app.action(/.+/, async (args: SlackBlockActionHandlerArgs) => {
     const { ack, body, action, respond } = args;
     await ack();
     const runtimeContext = await params.ctx.readRuntimeContext();
-    const eventScope = resolveSlackMonitorEventScope({
-      ctx: runtimeContext,
-      body,
-      context: args.context,
-      client: args.client,
-      onDrop: (reason) => runtimeContext.runtime.log?.(`slack:interaction drop action ${reason}`),
-    });
+    const eventScope = resolveSlackInteractionEventScope(runtimeContext, args, "action");
     if (eventScope === null) {
-      return;
-    }
-    if (runtimeContext.shouldDropMismatchedSlackEvent?.(body)) {
-      runtimeContext.runtime.log?.(
-        "slack:interaction drop block action payload (mismatched app/team)",
-      );
       return;
     }
     const parsed = parseSlackBlockAction({ body, action, log: runtimeContext.runtime.log });
     if (!parsed) {
       return;
     }
-    // Slack reports URL-button clicks too; navigation must not enqueue an agent interaction.
     if (isSlackReplyLinkAction(parsed)) {
       return;
     }
@@ -517,6 +500,7 @@ export function registerSlackBlockActionHandler(params: {
       }
       const auth = await authorizeSlackBlockAction(actionContext);
       if (!auth.allowed) {
+        await respondEphemeral(respond, "You are not authorized to use this control.");
         return;
       }
       await resolveSlackQuestionAction({
@@ -541,8 +525,33 @@ export function registerSlackBlockActionHandler(params: {
         return;
       }
     }
+    const agentText = agentControlText(pluginInteractionData);
+    const runAgentTap = async (auth: SlackBlockActionAuthorization, text: string) => {
+      const refusedSilently = await deliverSlackAgentButtonTap({
+        action: actionContext,
+        auth,
+        text,
+        senderAuthentication: resolveSlackSenderAuthentication(args.context),
+        handleSlackMessage: params.handleSlackMessage,
+        onAdmitted: async () => {
+          if (runtimeContext.isRuntimePolicyCurrent()) {
+            await updateSlackLegacyBlockAction(actionContext);
+          }
+        },
+      });
+      if (refusedSilently === undefined) {
+        await respondEphemeral(respond, "This button didn't reach the agent. Try again.");
+      } else if (refusedSilently) {
+        await respondEphemeral(respond, "You are not authorized to use this control.");
+      }
+    };
     const auth = await authorizeSlackBlockAction(actionContext);
     if (!auth.allowed) {
+      if (agentText !== undefined) {
+        await runAgentTap(auth, agentText);
+        return;
+      }
+      await respondEphemeral(respond, "You are not authorized to use this control.");
       return;
     }
     const destination = await runtimeContext.resolveSlackSystemEventRoute({
@@ -631,6 +640,10 @@ export function registerSlackBlockActionHandler(params: {
       if (pluginResult.matched && pluginResult.handled) {
         return;
       }
+    }
+    if (agentText !== undefined) {
+      await runAgentTap(auth, agentText);
+      return;
     }
     if (!route || !runtimeContext.isRuntimePolicyCurrent()) {
       return;

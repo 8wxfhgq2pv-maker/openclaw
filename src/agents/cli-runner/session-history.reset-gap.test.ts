@@ -1,5 +1,5 @@
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { useAutoCleanupTempDirTracker } from "../../../test/helpers/temp-dir.js";
 import { makeUserMessage } from "../../../test/helpers/user-message.js";
 import {
@@ -11,6 +11,7 @@ import { cleanupSessionStateForTest } from "../../test-utils/session-state-clean
 import { prepareSystemAgentRunAdmission } from "../admitted-run-context.js";
 import { SessionManager } from "../sessions/session-manager.js";
 import { buildAssistantMessage, buildUsageWithNoCost } from "../stream-message-shared.js";
+import { cliBackendLog } from "./log.js";
 import { loadCliSessionPromptContext } from "./session-history.js";
 
 const tempDirs = useAutoCleanupTempDirTracker((cleanup) => {
@@ -82,22 +83,45 @@ describe("Claude session gaps after a reset", () => {
             tools: [{ name: "sessions_history" }],
           })
         ).sessionGapContext;
-      // The first turn after the reset has no earlier messages in this chat.
       await expect(load()).resolves.toBeUndefined();
       await manager.appendMessageAsync(makeUserMessage("POST-RESET", 5000));
       await manager.appendMessageAsync(assistant("mock", 6000));
-      // Persisted row timestamps are wall-clock, so the window is asserted by count and models.
       const after =
         /^\[OpenClaw: 2 (earlier messages in this chat|messages occurred outside this Claude session) from \S+ to \S+, using "mock\/test-model"\. /;
       expect(await load()).toMatch(after);
       expect(await load()).toContain("earlier messages in this chat");
       if (!memory) {
-        // A durable native session resumed across the reset counts the same closed window.
         expect(await load("native-session")).toMatch(after);
         expect(await load("native-session")).toContain("outside this Claude session");
       }
     } finally {
       admission.close();
+    }
+  });
+
+  it("reports withheld raw history only when a fresh Claude session starts without it", async () => {
+    const { target, params } = await createSession();
+    const warn = vi.spyOn(cliBackendLog, "warn").mockImplementation(() => undefined);
+    const load = (nativeSessionId?: string) =>
+      loadCliSessionPromptContext({
+        ...params,
+        sessionKey: target.sessionKey,
+        sessionId: target.sessionId,
+        provider: "claude-cli",
+        nativeSessionId,
+        rawTranscriptReseedReason: "auth-unknown",
+      });
+    const refusals = () =>
+      warn.mock.calls.filter(([message]) => message.startsWith("cli session history refused"));
+    try {
+      await load("native-session");
+      expect(refusals()).toHaveLength(0);
+      await load();
+      expect(refusals()).toStrictEqual([
+        ["cli session history refused across auth boundary: reason=auth-unknown"],
+      ]);
+    } finally {
+      warn.mockRestore();
     }
   });
 

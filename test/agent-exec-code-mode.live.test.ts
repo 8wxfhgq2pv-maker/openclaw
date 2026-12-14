@@ -6,7 +6,7 @@ import path from "node:path";
 import { promisify } from "node:util";
 import { afterEach, describe, expect, it } from "vitest";
 import { collectRootPackageExcludedExtensionDirs } from "../scripts/lib/bundled-plugin-build-entries.mjs";
-import { vitestWorkerRuntimeAssets } from "../scripts/lib/vitest-worker-declarations.mts";
+import { vitestWorkerRuntimeAssets } from "../scripts/lib/package-root-modules.mts";
 import { isLiveTestEnabled } from "../src/agents/live-test-helpers.js";
 import type { AgentExecEnvelope } from "../src/commands/agent-exec-result.js";
 import { useAutoCleanupTempDirTracker } from "./helpers/temp-dir.js";
@@ -16,7 +16,7 @@ const tempDirs = useAutoCleanupTempDirTracker(afterEach);
 const openAiApiKey = process.env.OPENAI_API_KEY?.trim() ?? "";
 const describeLive = isLiveTestEnabled() && openAiApiKey.length > 0 ? describe : describe.skip;
 
-describeLive("agent exec Codex runtime with environment authentication", () => {
+describeLive("agent exec clean-install Code Mode with environment authentication", () => {
   it("starts without configuration and completes dependent filesystem calls", async () => {
     const root = tempDirs.make("openclaw-agent-exec-code-mode-live-");
     const home = path.join(root, "home");
@@ -32,8 +32,6 @@ describeLive("agent exec Codex runtime with environment authentication", () => {
     for (const filename of ["package.json", ...vitestWorkerRuntimeAssets]) {
       await fs.copyFile(path.join(repoRoot, filename), path.join(installedRoot, filename));
     }
-    // A source checkout discovers external plugins beside dist. Copy the built
-    // distribution with its package exclusions so discovery sees a clean install.
     await fs.cp(sourceDist, path.join(installedRoot, "dist"), {
       recursive: true,
       mode: constants.COPYFILE_FICLONE,
@@ -52,8 +50,6 @@ describeLive("agent exec Codex runtime with environment authentication", () => {
     const input = `code-mode-${randomUUID()}\n`;
     await fs.writeFile(path.join(workspace, "input.txt"), input);
 
-    // Exercise production discovery: no inherited test shortcuts, authored
-    // config, installed harness, external CLI credentials, or runtime override.
     const env: NodeJS.ProcessEnv = {
       PATH: process.env.PATH,
       SystemRoot: process.env.SystemRoot,
@@ -99,8 +95,6 @@ describeLive("agent exec Codex runtime with environment authentication", () => {
         },
       ));
     } catch (error) {
-      // Child-process failures retain stdout/stderr; never attach that raw
-      // error as a cause because live credentials could appear in diagnostics.
       const message = error instanceof Error ? error.message : String(error);
       // eslint-disable-next-line preserve-caught-error -- The raw cause can expose live credentials.
       throw new Error(message.replaceAll(openAiApiKey, "[REDACTED]"));
@@ -113,8 +107,7 @@ describeLive("agent exec Codex runtime with environment authentication", () => {
       status: "ok",
       provider: "openai",
       model: "gpt-5.6-luna",
-      // OpenClaw Code Mode is not the Codex harness's tool surface.
-      codeModeEngaged: false,
+      codeModeEngaged: true,
       final: "DONE",
     });
     expect(result.toolSummary?.tools).toEqual(expect.arrayContaining(["read", "write"]));

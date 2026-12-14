@@ -2,13 +2,15 @@ import { lstatSync, readdirSync } from "node:fs";
 import path from "node:path";
 import { LEGACY_IMPLICIT_AGENT_ID, normalizeAgentId } from "../../routing/session-key.js";
 import type { OpenClawRegisteredAgentDatabase } from "../../state/openclaw-agent-db-contract.js";
-import { prepareOpenClawAgentDatabaseRegistrySnapshotRead } from "../../state/openclaw-agent-db-registry-listing.js";
-import { listOpenClawRegisteredAgentDatabases } from "../../state/openclaw-agent-db-registry.js";
+import { inspectOpenClawAgentDatabaseOwner } from "../../state/openclaw-agent-db-owner-read.js";
 import {
-  inspectOpenClawAgentDatabaseOwner,
+  prepareOpenClawAgentDatabaseRegistrySnapshotRead,
+  listOpenClawRegisteredAgentDatabases,
+} from "../../state/openclaw-agent-db-registry-listing.js";
+import {
+  createOpenClawAgentDatabasePathMatcher,
   isIncognitoOpenClawAgentSqlitePath,
-} from "../../state/openclaw-agent-db.js";
-import { createOpenClawAgentDatabasePathMatcher } from "../../state/openclaw-agent-db.paths.js";
+} from "../../state/openclaw-agent-db.paths.js";
 import {
   listSqliteTargetCandidatePathsForSessionStorePath,
   parseSqliteTargetSuffixIndex,
@@ -20,7 +22,6 @@ import {
 } from "./session-store-read-candidates.js";
 import { captureSessionTranscriptStorageEnvironment } from "./transcript-target-binding.js";
 
-/** SQLite database target resolved from a legacy session store path. */
 export type ResolvedSqliteStoreTarget = {
   agentId?: string;
   ownerSource?:
@@ -42,7 +43,6 @@ type ResolveSqliteStoreTargetOptions = {
   registeredDatabases?: SessionStoreRegistryRead;
   isSameDatabasePath?: (left: string, right: string) => boolean;
   readCandidates?: readonly SessionStoreReadCandidate[];
-  /** Reports ordinary locator data failures, never candidate custody or native cleanup. */
   onReadError?: (error: unknown) => never;
 };
 
@@ -52,7 +52,6 @@ export type SessionStoreRegistryRead =
 
 export class SessionStoreRegistryReadRequired extends Error {}
 
-/** Demand registry facts only where target ownership actually consults them. */
 export function readSessionStoreRegistryRows(
   registry: SessionStoreRegistryRead | undefined,
   env?: NodeJS.ProcessEnv,
@@ -69,7 +68,6 @@ export function readSessionStoreRegistryRows(
   return registry ?? listOpenClawRegisteredAgentDatabases({ env });
 }
 
-/** Resolve physical ownership before the transcript reader acquires database custody. */
 export async function prepareSqliteTargetFromSessionStorePath(
   storePath: string,
   options: Pick<ResolveSqliteStoreTargetOptions, "agentId" | "defaultAgentId" | "env"> = {},
@@ -95,8 +93,6 @@ export async function prepareSqliteTargetFromSessionStorePath(
     registry.result.status === "available" ? registry.result.entries : registry.result,
   );
   signal?.throwIfAborted();
-  // Discovery keeps its captured roster. A later registration affects the next
-  // preparation; the storage owner validates the selected target at its effect.
   return resolveSessionSqliteTargetInWorker({ ...input, registeredDatabases }, signal);
 }
 
@@ -115,7 +111,6 @@ function resolvePersistedOwners(
   ];
   let databaseOwner: string | undefined;
   if (registeredOwners.length === 1) {
-    // Registry precedence makes inspection redundant, but filesystem errors still propagate.
     hasFilesystemEntry(pathname, options.onReadError);
   } else {
     databaseOwner = resolveDatabaseOwner(pathname, options.readCandidates, options.onReadError);
@@ -210,7 +205,6 @@ function resolveCustomStoreSqlitePath(params: {
         params.options.onReadError?.(error);
         throw error;
       }
-      // A missing target directory has no occupied on-disk suffixes.
     }
     const candidatePathAt = (index: number) =>
       path.join(sessionsDir, index === 1 ? `${prefix}.sqlite` : `${prefix}.${index}.sqlite`);
@@ -270,9 +264,6 @@ function resolveCustomStoreSqlitePath(params: {
         : !unsuffixedAvailable
           ? "occupied-unsuffixed"
           : "configured-default";
-  // Fixed-store precedence is: persisted unsuffixed owner, the agent's own persisted suffix,
-  // configured-default unsuffixed ownership, then a new suffix. Filenames never infer ownership.
-  // This keeps promotions stable and guarantees one physical SQLite target per agent.
   return {
     agentId,
     path: useUnsuffixedPath ? unsuffixedPath : agentSuffixedTarget.path,
@@ -281,7 +272,6 @@ function resolveCustomStoreSqlitePath(params: {
   };
 }
 
-/** Resolves the SQLite database target that owns a legacy session store path. */
 export function resolveSqliteTargetFromSessionStorePath(
   storePath: string,
   options: ResolveSqliteStoreTargetOptions = {},
@@ -322,8 +312,6 @@ export function resolveSqliteTargetFromSessionStorePath(
     return {
       agentId: ownerAgentId,
       path: unsuffixedTarget.path,
-      // Exact locators are shared session stores: scoped keys partition rows inside one file.
-      // The physical schema owner must never turn the first caller into the store's sole owner.
       shared: true,
       ownerSource:
         registeredOwners.length === 1
@@ -338,7 +326,6 @@ export function resolveSqliteTargetFromSessionStorePath(
   return resolveCustomStoreSqlitePath({ unsuffixedPath: unsuffixedTarget.path, options });
 }
 
-/** Lists durable owners recorded in the fixed store's bounded SQLite sibling family. */
 export function listDurableSqliteTargetOwnersForSessionStorePath(storePath: string): string[] {
   const owners = new Set<string>();
   for (const candidatePath of listSqliteTargetCandidatePathsForSessionStorePath(storePath)) {
@@ -350,7 +337,6 @@ export function listDurableSqliteTargetOwnersForSessionStorePath(storePath: stri
   return [...owners];
 }
 
-/** Lists the logical store's unsuffixed target plus durable owned partitions. */
 export function listDurableSqliteTargetPathsForSessionStorePath(storePath: string): string[] {
   const candidates = listSqliteTargetCandidatePathsForSessionStorePath(storePath);
   return candidates.filter(

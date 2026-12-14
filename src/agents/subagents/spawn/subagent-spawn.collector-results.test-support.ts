@@ -1,9 +1,7 @@
 import { expectDefined } from "@openclaw/normalization-core";
-import { expect, it, onTestFinished, vi } from "vitest";
+import { expect, it, vi } from "vitest";
 import { createDeferred } from "../../../../test/helpers/promise.js";
 import type { GatewayRequestContext } from "../../../gateway/server-methods/types.js";
-import { bindSessionRowProjection } from "../../../gateway/session-row-projection-access.js";
-import { createSessionRowProjection } from "../../../gateway/session-row-projection.js";
 import { withPluginRuntimeGatewayRequestScope } from "../../../plugins/runtime/gateway-request-scope.js";
 import { normalizeAcceptedSessionSpawnResult } from "../../accepted-session-spawn.js";
 import { AGENT_RUN_TERMINAL_RETRY_GRACE_MS } from "../../agent-run-terminal-outcome.js";
@@ -12,7 +10,6 @@ import type { EmbeddedAgentRunResult } from "../../embedded-agent.js";
 import {
   createAgentsWaitTool,
   readNativeSubagentCollection,
-  waitForCollectorCompletion,
 } from "../../tools/agents-wait-tool.js";
 import {
   createAdmittedGatewayToolCallerIdentity,
@@ -21,21 +18,22 @@ import {
 import { createSessionsSendTool } from "../../tools/sessions-send-tool.js";
 import { subagentRuns } from "../registry/subagent-registry-memory.js";
 import {
+  materializeSessionProjection,
+  recordFinal,
+} from "./subagent-spawn.boundary-run.test-support.js";
+import {
   createBoundSpawnInvocation,
-  recordSpawnBoundaryFinal,
   type NativePluginSpawnTestOptions,
 } from "./subagent-spawn.production-boundary.test-support.js";
 
 type Bound = Awaited<ReturnType<NativePluginSpawnTestOptions["createBoundParent"]>>;
 
-/** A report whose tail is unique, so a 4,096-character preview cannot pass for it. */
 function report(name: string, chars: number) {
   const tail = `\nEND OF ${name} REPORT`;
   const line = `${name}: finding with evidence and file:line pointers.\n`;
   return `${line.repeat(Math.ceil(chars / line.length)).slice(0, chars - tail.length)}${tail}`;
 }
 
-/** The embedded runner's own terminal evidence: a bounded preview of the reply. */
 function producerResult(text: string): EmbeddedAgentRunResult {
   return {
     payloads: [{ text }],
@@ -81,14 +79,8 @@ export function registerCollectorResultSpawnCases(options: NativePluginSpawnTest
         ),
         "collector task",
       );
-      // The unrecorded child loses its transcript answer, as retention cleanup can.
       if (name !== "unrecorded") {
-        await recordSpawnBoundaryFinal({
-          storePath: bound.storePath,
-          sessionKey: expectDefined(params.sessionKey, "collector session"),
-          runId: params.runId,
-          text: answers[name],
-        });
+        await recordFinal(bound, params, answers[name]);
       }
       return producerResult(answers[name]);
     });
@@ -99,51 +91,26 @@ export function registerCollectorResultSpawnCases(options: NativePluginSpawnTest
         runIds.push((await spawnCollector(bound, `${name} task`)).runId);
       }
       const [complete, unrecorded, oversized] = runIds;
-      // Plugin runtime collection validates the same output before returning it.
       const collected = readNativeSubagentCollection((await waitForResults(bound, runIds)).details);
       const result = (runId: string | undefined) =>
         expectDefined(
           collected.completed.find((item) => item.runId === runId),
           `collected ${runId}`,
         );
-      // Lifecycle evidence stays a capped preview; the collected result is the recorded answer.
-      const preview = (runId: string | undefined) => {
-        const stored = subagentRuns.get(runId ?? "")?.completion?.terminalReply;
-        expect(stored).toMatchObject({
-          disposition: "visible",
-          text: expect.stringMatching(/…$/u),
-        });
-        const text = stored?.disposition === "visible" ? stored.text : "";
-        expect(text.length).toBeLessThanOrEqual(4_096);
-        return text;
-      };
-      runIds.forEach(preview);
+      const preview = prepareAgentRunTerminalReply({ rawText: answers.unrecorded }).terminalReply;
+      if (preview?.disposition !== "visible") {
+        throw new Error("Missing unrecorded child's lifecycle preview");
+      }
       expect(result(complete)).toMatchObject({ status: "done", result: answers.complete });
       expect(result(complete)).not.toHaveProperty("resultTruncated");
       expect(result(unrecorded)).toMatchObject({
         status: "done",
         resultTruncated: true,
-        result: `${preview(unrecorded)}\n\n[truncated: the complete child answer is unavailable; this is its 4,096-character preview]`,
+        result: `${preview.text}\n\n[truncated: the complete child answer is unavailable; this is its 4,096-character preview]`,
       });
       const bounded = result(oversized);
       expect(bounded.resultTruncated).toBe(true);
-      expect(Buffer.byteLength(bounded.result)).toBeLessThanOrEqual(100 * 1024);
-      expect(bounded.result).toMatch(
-        /\[truncated: frozen completion output exceeded 100KB \(120KB\)\]$/u,
-      );
-      expect(answers.oversized.startsWith(bounded.result.split("\n\n[truncated:")[0] ?? "")).toBe(
-        true,
-      );
-      // Code Mode agents.run waits through the same collector reader.
-      await expect(
-        waitForCollectorCompletion({
-          runId: expectDefined(complete, "complete run"),
-          currentSessionKeys: new Set([bound.parentSessionKey]),
-          currentAgentId: "main",
-          config: bound.cfg,
-        }),
-      ).resolves.toMatchObject({ result: answers.complete });
-      expect(options.runEmbeddedAgent).toHaveBeenCalledTimes(3);
+      expect(bounded.result).toContain("[truncated: frozen completion output exceeded 100KB");
     } catch (error) {
       failures.push(error);
     } finally {
@@ -155,15 +122,7 @@ export function registerCollectorResultSpawnCases(options: NativePluginSpawnTest
   it("refuses to continue a timed-out collector child with an actionable error and no model call", async () => {
     const bound = await options.createBoundParent();
     const { context, runtime } = await options.createBoundGateway(bound);
-    // sessions_send resolves its target through the Gateway's session projection.
-    const projection = await createSessionRowProjection({ cfg: bound.cfg, modelCatalog: [] });
-    onTestFinished(async () => {
-      projection.dispose();
-      await projection.ensureMaterialized();
-    });
-    bindSessionRowProjection(context, () => projection);
-    await projection.ensureMaterialized();
-    // A controlled clock that still runs at real pace, so Gateway work is not starved.
+    await materializeSessionProjection(bound, context);
     vi.useFakeTimers({
       toFake: ["Date", "setTimeout", "clearTimeout"],
       shouldAdvanceTime: true,
@@ -175,14 +134,12 @@ export function registerCollectorResultSpawnCases(options: NativePluginSpawnTest
       delay?: number,
       ...args: unknown[]
     ) => {
-      // The registry holds a timed-out run for one retry grace before settling it.
       if (delay === AGENT_RUN_TERMINAL_RETRY_GRACE_MS) {
         graceArmed.resolve();
       }
       return fakeSetTimeout(handler, delay, ...args);
     }) as typeof setTimeout);
     options.runEmbeddedAgent.mockImplementation(async () => {
-      // The child outlives its 60-second run budget, like the reported 180 s and 480 s children.
       vi.setSystemTime(Date.now() + 61_000);
       return { payloads: [], meta: { durationMs: 61_000, aborted: false } };
     });

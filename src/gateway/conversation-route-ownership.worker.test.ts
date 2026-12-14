@@ -1,5 +1,5 @@
 import { isRecord } from "@openclaw/normalization-core/record-coerce";
-import { afterAll, afterEach, beforeAll, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, expect, it, vi, onTestFinished } from "vitest";
 import { awaitGateBeforeSettlement, createDeferred } from "../../test/helpers/promise.js";
 import { observeHostDataSql } from "../../test/helpers/sqlite-statement-execution-counter.js";
 import type { ChannelMessagingAdapter } from "../channels/plugins/types.core.js";
@@ -13,7 +13,6 @@ import { resolveConversationRouteFingerprint } from "../config/sessions/conversa
 import { replaceSessionEntrySync } from "../config/sessions/session-accessor.sqlite-entry.js";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
 import { requireNodeSqlite } from "../infra/node-sqlite.js";
-import { currentConversationBindingPublication } from "../infra/outbound/current-conversation-bindings.publication.js";
 import { createChannelHandler } from "../infra/outbound/deliver-channel.js";
 import { getSessionBindingService } from "../infra/outbound/session-binding-service.js";
 import type { SqliteWorkerOperations } from "../infra/sqlite-worker-contract.js";
@@ -23,8 +22,6 @@ import { setActivePluginRegistry, resetPluginRuntimeStateForTest } from "../plug
 import { buildConversationRef } from "../routing/conversation-ref.js";
 import { openOpenClawAgentDatabase } from "../state/openclaw-agent-db.js";
 import { runOpenClawAgentWriteAdmission } from "../state/openclaw-agent-write-admission.js";
-import { openOpenClawStateDatabase } from "../state/openclaw-state-db.js";
-import { captureOpenClawStateWorkerContext } from "../state/openclaw-state-worker-context.js";
 import {
   createChannelTestPluginBase,
   createOutboundTestPlugin,
@@ -36,6 +33,7 @@ import {
 } from "../test-utils/openclaw-test-state.js";
 import {
   prepareConversationDeliveryRouteAuthorization,
+  prepareConversationRouteEligibilitiesForAgent,
   resolveConversationRouteEligibilitiesForAgent,
   withAuthorizedConversationDelivery,
   withAuthorizedQueuedConversationDelivery,
@@ -115,13 +113,7 @@ it("expires plugin binding inspection when async route preparation settles", asy
       );
       const inspections = inspect();
       expect(inspections).toMatchObject([{ status: "available", binding: { targetSessionKey } }]);
-      return inspections.map(
-        (inspection) => () =>
-          inspection.status === "available" &&
-          inspection.binding?.targetSessionKey === targetSessionKey
-            ? { kind: "agent", agentId: "main" }
-            : { kind: "unavailable" },
-      );
+      return inspections.map(() => () => ({ kind: "agent", agentId: "main" }));
     },
   };
   installReefPlugin({
@@ -189,7 +181,6 @@ it.each(["final", "queued"] as const)(
       await expect(attempt(async () => undefined)).resolves.toBeUndefined();
     } finally {
       sql.restore();
-      // Existing shared-state route-owner checks are a separate authority boundary.
       expect(
         sql.queries.filter((query) =>
           /\b(?:conversations|conversation_deliveries|session_conversations)\b/i.test(query),
@@ -230,7 +221,6 @@ it.each(["final", "queued"] as const)(
         phase === "final" ? { conversationRef } : { operationId },
         (facts) => () => {
           expect(facts.conversation?.nativeChannelId).toBe("native-original");
-          // Another connection cannot supersede the selected route before attempt admission.
           expect(() => changeRoute.run("native-racing", conversationRef)).toThrow(/locked|busy/i);
         },
       );
@@ -289,13 +279,13 @@ it.each(["final", "queued"] as const)(
               request.facts.publication.kind === "conversation-authority"
             ) {
               refusedGrants++;
-              admission.finish();
+              const finishing = admission.finish();
+              onTestFinished(() => finishing);
             }
             admit(request, grant);
           }, attachment);
           return admission;
         });
-      // An illicit dispatch must settle so the regression fails without blocking cleanup.
       sendText.mockResolvedValueOnce({ channel: "reef", messageId: `refused-${phase}` });
       try {
         await expect(handler.sendText("refused before dispatch")).rejects.toThrow();
@@ -339,11 +329,9 @@ it.each(["final", "queued"] as const)(
         .catch((error: unknown) => error);
       try {
         await awaitGateBeforeSettlement(entered.promise, pending, "Authority reply was not held");
-        // The physical method starts under the grant, before its worker reply can be delayed.
         expect(sendText).toHaveBeenCalledOnce();
         changeRoute.run("native-revoked", conversationRef);
         release.resolve();
-        // The worker and FIFO release before the in-flight transport settles.
         await runOpenClawAgentWriteAdmission({ agentId: "main", path: storePath }, async () => {});
         expect(settled).toBe(false);
         effect.resolve({ channel: "reef", messageId: `sent-${phase}` });
@@ -366,7 +354,7 @@ it.each(["final", "queued"] as const)(
   },
 );
 
-it("allows no-op binding delivery and fences a retained grant after reassignment", async () => {
+it("allows owned delivery, rejects another agent's conversation, and fences a retained grant after reassignment", async () => {
   const cfg: OpenClawConfig = {
     ...config,
     agents: { entries: { main: {}, other: {} } },
@@ -379,9 +367,6 @@ it("allows no-op binding delivery and fences a retained grant after reassignment
     ...createOutboundTestPlugin({ id: "reef", outbound: { deliveryMode: "direct", sendText } }),
     conversationBindings: { supportsCurrentConversationBinding: true },
   });
-  openOpenClawStateDatabase();
-  const identity = captureOpenClawStateWorkerContext().admission.identity.key;
-  expect(identity).toMatch(/^file:/);
   const conversation = await readConversation(scope, conversationRef);
   expect(conversation).toMatchObject({ sessionKey, nativeChannelId: "native-original" });
   const authority = {
@@ -391,24 +376,35 @@ it("allows no-op binding delivery and fences a retained grant after reassignment
     conversationRef,
     expectedRouteFingerprint: resolveConversationRouteFingerprint(conversation!),
   };
+  const foreignPeer = "foreign-binding-authority";
+  const foreignSeed = seedConversation(foreignPeer);
+  const foreignConversation = await readConversation(
+    foreignSeed.scope,
+    foreignSeed.conversationRef,
+  );
+  expect(foreignConversation).toMatchObject({ nativeChannelId: "native-original" });
   const bindings = getSessionBindingService();
   await bindings.bind({
     conversation: bindingRef,
     targetSessionKey: sessionKey,
     targetKind: "session",
   });
+  await bindings.bind({
+    conversation: { channel: "reef", accountId: "default", conversationId: foreignPeer },
+    targetSessionKey: "agent:other:reef:channel:foreign",
+    targetKind: "session",
+  });
   const routeAuthority = await prepareConversationDeliveryRouteAuthorization({
     ...authority,
     conversation: conversation!,
   });
-  type BindingChange = Parameters<
-    Parameters<typeof currentConversationBindingPublication.subscribeFacts>[0]
-  >[0];
-  const changes: BindingChange[] = [];
-  const unsubscribe = currentConversationBindingPublication.subscribeFacts((change) => {
-    changes.push(change);
+  const prepared = await prepareConversationRouteEligibilitiesForAgent({
+    config: cfg,
+    agentId: "main",
+    conversations: [conversation!, foreignConversation!],
   });
   try {
+    expect(prepared.read()).toEqual(["eligible", "denied"]);
     const handler = await createChannelHandler({
       cfg,
       channel: "reef",
@@ -418,22 +414,33 @@ it("allows no-op binding delivery and fences a retained grant after reassignment
     });
     const missingRef = { ...bindingRef, conversationId: "missing-retained-binding-authority" };
     expect(await bindings.resolveByConversationAsync(missingRef)).toBeNull();
-    expect(changes).toHaveLength(2);
-    const [pending, settled] = changes;
-    if (!pending || !settled || !("operation" in pending) || !("operation" in settled)) {
-      throw new Error("Missing native pending/settled binding operation");
-    }
-    expect(changes).toMatchObject([
-      { kind: "pending", identity },
-      { kind: "settled", identity, outcome: "unchanged" },
-    ]);
-    expect(settled.operation).toBe(pending.operation);
     await expect(handler.sendText("allowed after no-op settlement")).resolves.toMatchObject({
       messageId: "allowed",
     });
-    expect(sendText).toHaveBeenCalledOnce();
+    expect(sendText).toHaveBeenCalledTimes(1);
 
-    // Only the runtime binding changes; the retained config, plugin, and conversation stay current.
+    const foreignHandler = await createChannelHandler({
+      cfg,
+      channel: "reef",
+      to: `reef:${foreignPeer}`,
+      withDirectAdapterHandoff: (initiate) =>
+        withAuthorizedConversationDelivery(
+          {
+            config: cfg,
+            readCurrentConfig: () => cfg,
+            agentId: "main",
+            scope,
+            conversationRef: foreignSeed.conversationRef,
+            expectedRouteFingerprint: resolveConversationRouteFingerprint(foreignConversation!),
+          },
+          initiate,
+        ),
+    });
+    await expect(foreignHandler.sendText("rejected for the other agent")).rejects.toThrow(
+      "Conversation is no longer available to this agent",
+    );
+    expect(sendText).toHaveBeenCalledTimes(1);
+
     const replacement = await bindings.bind({
       conversation: bindingRef,
       targetSessionKey: "agent:other:reef:channel:replacement",
@@ -442,15 +449,14 @@ it("allows no-op binding delivery and fences a retained grant after reassignment
     expect(replacement).toMatchObject({
       targetSessionKey: "agent:other:reef:channel:replacement",
     });
-    const committed = changes.find((change) => "receipt" in change);
-    expect(committed).toMatchObject({ receipt: { source: { identity } } });
     expect(await readConversation(scope, conversationRef)).toEqual(conversation);
+    expect(() => prepared.read()).toThrow("Conversation binding ownership changed");
     await expect(handler.sendText("rejected after runtime reassignment")).rejects.toThrow(
       "Conversation binding ownership changed",
     );
-    expect(sendText).toHaveBeenCalledOnce();
+    expect(sendText).toHaveBeenCalledTimes(1);
   } finally {
-    unsubscribe();
+    prepared.dispose();
     routeAuthority.dispose();
   }
 });

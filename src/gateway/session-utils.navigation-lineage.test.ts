@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { buildSubagentRunReadIndexFromRuns } from "../agents/subagents/registry/subagent-registry-queries.js";
 import {
   seedSubagentRunForReadTest,
   resetSubagentRegistryForTests,
@@ -12,6 +13,7 @@ import type { SessionEntry } from "../config/sessions.js";
 import { resetAgentEventsForTest } from "../infra/agent-events.js";
 import { claimAgentRunContext, releaseAgentRunContext } from "../infra/agent-run-registry.js";
 import { listSessionFixture } from "./session-list.test-support.js";
+import { resolveSessionChildOwners } from "./session-utils-core.js";
 import { seedSessionEntries, useSessionStoreFixture } from "./session-utils.test-support.js";
 
 const storePath = useSessionStoreFixture("session-navigation-retention-");
@@ -27,6 +29,40 @@ afterEach(async () => {
   resetAgentEventsForTest({ preserveListeners: true });
   await resetSubagentRegistryForTests({ persist: false });
   clearRuntimeConfigSnapshot();
+});
+
+test("resolves durable native lineage without inspecting retained execution state", () => {
+  const key = "agent:main:subagent:finished";
+  const parent = "agent:main:dashboard:parent";
+  const execution = { status: "terminal" as const, startedAt: old - 1_000, endedAt: old };
+  let executionReads = 0;
+  const run = {
+    runId: "retained-finished",
+    childSessionKey: key,
+    requesterSessionKey: parent,
+    requesterDisplayKey: "parent",
+    task: "finished child",
+    cleanup: "keep" as const,
+    createdAt: old - 2_000,
+    get execution() {
+      executionReads++;
+      return execution;
+    },
+  };
+  const subagentRuns = buildSubagentRunReadIndexFromRuns({
+    runs: new Map([[run.runId, run]]),
+    now,
+  });
+  executionReads = 0;
+  expect(
+    resolveSessionChildOwners({
+      key,
+      entry: { sessionId: "finished", updatedAt: old, spawnedBy: parent },
+      now,
+      subagentRuns,
+    }),
+  ).toEqual([parent]);
+  expect(executionReads).toBe(0);
 });
 
 test.each(["idle", "fork", "visible spawn", "native spawn", "legacy native spawn"] as const)(
@@ -79,7 +115,6 @@ test.each(["idle", "fork", "visible spawn", "native spawn", "legacy native spawn
     }
     expect(find(parentKey)?.childSessions).toEqual([childKey]);
     expect((await list(parentKey)).sessions.map((row) => row.key)).toEqual([childKey]);
-    // Navigation persists without retaining runtime delegation ownership.
     expect(find(controllerKey)?.childSessions).toBeUndefined();
     expect((await list(controllerKey)).sessions).toEqual([]);
     child.archivedAt = now;
@@ -150,7 +185,6 @@ test.each(["explicit", "legacy"] as const)(
           callGateway: vi.fn(),
         });
       await expect(send()).rejects.toThrow("controlled by another active session");
-      // Cancellation is not a transfer: the foreign executor still occupies the child.
       seedSubagentRunForReadTest({
         ...foreignRun,
         killIntent: { requestedAt: now, reason: "cancel" },
@@ -160,7 +194,6 @@ test.each(["explicit", "legacy"] as const)(
         ...foreignRun,
         endedAt: now,
       });
-      // A terminal row cannot confer control even while executor cleanup retains its claim.
       expect((await list(controller)).sessions).toEqual([]);
       expect((await list(parent)).sessions.map((row) => row.key)).toEqual([child]);
     } finally {
@@ -168,7 +201,6 @@ test.each(["explicit", "legacy"] as const)(
         releaseAgentRunContext(runId, claim);
       }
     }
-    // A process-local row without its execution claim is only historical data.
     expect((await list(controller)).sessions).toEqual([]);
     expect((await list(parent)).sessions.map((row) => row.key)).toEqual([child]);
   },

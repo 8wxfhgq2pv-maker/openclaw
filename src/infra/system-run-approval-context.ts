@@ -13,7 +13,6 @@ import {
   readNonBlankString,
 } from "./system-run-normalize.js";
 
-// System-run approval context normalizes prepared node-run payloads before exec policy.
 export type PreparedRunExecPolicy = {
   security: ExecSecurity;
   ask: ExecAsk;
@@ -26,16 +25,6 @@ type PreparedRunPayload = {
     complete: boolean;
     patterns: AllowAlwaysPattern[];
   };
-};
-
-type SystemRunApprovalRequestContext = {
-  plan: SystemRunApprovalPlan | null;
-  commandArgv: string[] | undefined;
-  commandText: string;
-  commandPreview: string | null;
-  cwd: string | null;
-  agentId: string | null;
-  sessionKey: string | null;
 };
 
 type SystemRunApprovalRuntimeContext =
@@ -114,7 +103,7 @@ export function resolveSystemRunApprovalRequestContext(params: {
   cwd?: unknown;
   agentId?: unknown;
   sessionKey?: unknown;
-}): SystemRunApprovalRequestContext {
+}) {
   const host = normalizeNonEmptyString(params.host) ?? "";
   const normalizedPlan =
     host === "node" ? normalizeSystemRunApprovalPlan(params.systemRunPlan) : null;
@@ -142,7 +131,6 @@ export function resolveSystemRunApprovalRequestContext(params: {
   };
 }
 
-/** Build the runtime approval context from already-normalized command inputs. */
 export function resolveSystemRunApprovalRuntimeContext(params: {
   plan?: unknown;
   command?: unknown;

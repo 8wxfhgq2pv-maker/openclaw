@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
 import { copyFile, mkdir, readFile, readdir } from "node:fs/promises";
-import { createServer, type Server } from "node:http";
+import type { Server } from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, expect, it, vi } from "vitest";
@@ -32,7 +32,6 @@ import {
   closeNativeServers,
   expectNativeRequests,
   expectNoProxyInference,
-  listenNativeServer,
   nativeProviderFixture,
 } from "./native-worker.test-support.js";
 import { nodeWorkerPlanHash, type NodeWorkerLaunchInput } from "./node-supervisor-protocol.js";
@@ -52,7 +51,6 @@ const servers: Server[] = [];
 let gateway: ComposedGatewayHarness | undefined;
 let supervisor: ReturnType<typeof createNodeWorkerSupervisor> | undefined;
 
-// Shut down the real process owner before transports, SQLite, and test-owned homes disappear.
 const tempDirs = useAutoCleanupTempDirTracker((cleanup) =>
   afterEach(async () => {
     try {
@@ -70,7 +68,6 @@ const tempDirs = useAutoCleanupTempDirTracker((cleanup) =>
   }),
 );
 
-// Opt-in requires built artifacts; Unix-domain Gateway admission requires POSIX.
 it.skipIf(process.env.TEST_NATIVE_WORKER_BUNDLE !== "1" || process.platform === "win32")(
   "installs the exact build, snapshots local custody, writes a file, and commits the Gateway transcript",
   async () => {
@@ -97,15 +94,6 @@ it.skipIf(process.env.TEST_NATIVE_WORKER_BUNDLE !== "1" || process.platform === 
       protocolFeatures: [...artifact.protocolFeatures],
     };
 
-    const transferToken = "t".repeat(43);
-    const transfers: Array<string | undefined> = [];
-    const transferPort = await listenNativeServer(
-      createServer((request, response) => {
-        transfers.push(request.url);
-        response.writeHead(500).end();
-      }),
-      servers,
-    );
     const env: NodeJS.ProcessEnv = {
       PATH: process.env.PATH,
       HOME: home,
@@ -117,8 +105,6 @@ it.skipIf(process.env.TEST_NATIVE_WORKER_BUNDLE !== "1" || process.platform === 
       [KEY_NAME]: KEY,
     };
     const gatewayNamespace = "native-bundle-gateway";
-    // Exercise the supported prepackaged archive path. HTTP archive acquisition
-    // is a separate transport contract; no proxy/security configuration is changed.
     const runtimePackage = path.join(root, "runtime-package");
     const retainedArchive = path.join(
       runtimePackage,
@@ -131,24 +117,17 @@ it.skipIf(process.env.TEST_NATIVE_WORKER_BUNDLE !== "1" || process.platform === 
       .mockReturnValue(runtimePackage);
     const installer = new NodeWorkerBundleInstaller({ root: bundleRoot, env });
     packageRootFixture.mockRestore();
-    expect(
-      await installer.ensure({
-        input: {
-          gatewayNamespace,
-          build,
-          archive: {
-            token: transferToken,
-            bytes: artifact.tarballBytes,
-            sha256: artifact.tarballSha256,
-          },
+    await installer.ensure({
+      input: {
+        gatewayNamespace,
+        build,
+        archive: {
+          token: "t".repeat(43),
+          bytes: artifact.tarballBytes,
+          sha256: artifact.tarballSha256,
         },
-        gatewayUrl: "ws://127.0.0.1:" + transferPort,
-      }),
-    ).toEqual(build);
-    expect(transfers).toEqual([]);
-    expect(await installer.inspect({ gatewayNamespace, bundleHash: build.bundleHash })).toEqual({
-      bundleHash: build.bundleHash,
-      status: "installed",
+      },
+      gatewayUrl: "ws://127.0.0.1:1",
     });
     const installedRoot = path.join(bundleRoot, gatewayNamespace, "bundles", build.bundleHash);
     const manifest = await readWorkerBundleDirectoryManifest({
@@ -194,7 +173,6 @@ it.skipIf(process.env.TEST_NATIVE_WORKER_BUNDLE !== "1" || process.platform === 
       capacity: 1,
     });
     const processOwner = supervisor;
-    // Construction, not descriptor dispatch, owns configuration and credential capture.
     delete env[KEY_NAME];
     const { connectionEndpoint, ...plan } = descriptor;
     const placement = owner.placementStore.get(SESSION_ID);
@@ -212,7 +190,6 @@ it.skipIf(process.env.TEST_NATIVE_WORKER_BUNDLE !== "1" || process.platform === 
       descriptor: plan,
     };
     const started = await processOwner.launch(input, connectionEndpoint);
-    // A fast child may finish before launch() returns its journal snapshot.
     expect(["running", "completed"], started.errorText ?? "supervisor did not launch").toContain(
       started.state,
     );

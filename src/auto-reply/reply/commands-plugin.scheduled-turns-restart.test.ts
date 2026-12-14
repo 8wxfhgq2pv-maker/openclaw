@@ -11,10 +11,7 @@ import {
   withCommandPlugin,
 } from "./commands-plugin.scheduled-turns.test-support.js";
 
-// No scheduled occurrence may reach an ordinary session prompt or the embedded model runner.
 const guards = vi.hoisted(() => ({ embeddedRuns: 0 }));
-// A real restart is a new Gateway process. In-process, only the process identity the Gateway
-// thread reports to the scheduler changes; the claim, plugins and state database are real.
 const gatewayProcess = vi.hoisted(() => ({ id: undefined as string | undefined, restarts: 0 }));
 vi.mock("../../cron/plugin-command-schedule.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../../cron/plugin-command-schedule.js")>();
@@ -24,8 +21,6 @@ vi.mock("../../cron/plugin-command-schedule.js", async (importOriginal) => {
       gatewayProcess.id ?? actual.currentPluginCommandHostProcessId(),
   };
 });
-// The build a Gateway process loaded is read once at its startup; a restarted process may have
-// loaded another build. Outside the bundled cases the real provenance applies.
 const loadedBuild = vi.hoisted(() => ({
   active: false,
   buildId: null as string | null,
@@ -73,7 +68,6 @@ afterEach(() => {
 
 type RestartChange = NonNullable<Parameters<Fixture["restart"]>[0]>;
 
-/** Restarts as a new Gateway process, applying `change` while it is down. */
 async function restartGateway(fixture: Fixture, change?: RestartChange) {
   await fixture.restart(async (cfg, pluginDir) => {
     gatewayProcess.restarts += 1;
@@ -82,7 +76,6 @@ async function restartGateway(fixture: Fixture, change?: RestartChange) {
   });
 }
 
-/** A core-bundled fixture plugin served by a Gateway process that loaded `buildId`. */
 async function withBundledCommandPlugin(
   run: (fixture: Fixture) => Promise<void>,
   buildId: string | null = "2026.10.22-0123456789ab-2026-10-22T00-00-00.000Z",
@@ -102,7 +95,6 @@ async function withBundledCommandPlugin(
   );
 }
 
-/** One occurrence before the restart spends the first of the two allowed attempts. */
 async function acceptAndRunOnce(fixture: Fixture) {
   const id = await createContinuation(fixture);
   fixture.handler.mockImplementation(() => ({ text: "before restart" }));
@@ -111,41 +103,57 @@ async function acceptAndRunOnce(fixture: Fixture) {
   return id;
 }
 
-describe("requester-admitted scheduled commands across a Gateway restart", () => {
-  it("re-arms an accepted schedule onto the restarted plugin and still ends at its budget", async () => {
-    await withCommandPlugin(async (fixture) => {
-      const id = await acceptAndRunOnce(fixture);
-      const original = fixture.pluginIncarnation();
-      await restartGateway(fixture);
-      expect(fixture.pluginIncarnation()).toBeDefined();
-      expect(fixture.pluginIncarnation()).not.toBe(original);
-      fixture.handler.mockImplementation((ctx) => ({ text: "after restart: " + ctx.args }));
-      await expect(fixture.cron.run(id, "force")).resolves.toMatchObject({ ok: true, ran: true });
-      expect(fixture.handler).toHaveBeenCalledTimes(1);
-      expect(fixture.scheduledResults).toMatchObject([
-        { status: "ok", outputText: "before restart" },
-        { status: "ok", outputText: "after restart: undefined" },
-      ]);
-      expect(JSON.stringify(await fixture.assistantOutputs())).toContain("after restart");
-      // The final allowed attempt retires it under the instance the claim re-armed it onto.
-      const [completed] = await fixture.readJobs();
-      expect(completed).toMatchObject({
-        enabled: false,
-        state: {
-          pluginCommandRuns: 2,
-          pluginCommandBinding: {
-            hostProcessId: "restarted-gateway-1",
-            pluginIncarnation: fixture.pluginIncarnation(),
-          },
-        },
-      });
-      // A completed schedule stays completed across another restart.
-      await restartGateway(fixture);
-      await expect(fixture.cron.run(id, "force")).resolves.toMatchObject({ ran: false });
-      expect(fixture.handler).toHaveBeenCalledTimes(1);
-      expect(fixture.scheduledResults).toHaveLength(2);
-    });
+async function expectRetired(fixture: Fixture) {
+  expect(fixture.handler).not.toHaveBeenCalled();
+  expect(fixture.scheduledResults).toEqual([]);
+  expect((await fixture.readJobs())[0]).toMatchObject({
+    enabled: false,
+    state: { pluginCommandRuns: 0 },
   });
+}
+
+describe("requester-admitted scheduled commands across a Gateway restart", () => {
+  it.each([false, true])(
+    "re-arms the same code and exhausts its budget (bundled=%s)",
+    async (bundled) => {
+      const withPlugin = bundled ? withBundledCommandPlugin : withCommandPlugin;
+      await withPlugin(async (fixture) => {
+        const id = await acceptAndRunOnce(fixture);
+        if (bundled) {
+          expect((await fixture.readJobs())[0]?.state.pluginCommandBinding?.sourceDigest).toMatch(
+            /^bundled-build:/u,
+          );
+        }
+        const original = fixture.pluginIncarnation();
+        await restartGateway(fixture);
+        expect(fixture.pluginIncarnation()).toBeDefined();
+        expect(fixture.pluginIncarnation()).not.toBe(original);
+        fixture.handler.mockImplementation((ctx) => ({ text: "after restart: " + ctx.args }));
+        await expect(fixture.cron.run(id, "force")).resolves.toMatchObject({ ok: true, ran: true });
+        expect(fixture.handler).toHaveBeenCalledTimes(1);
+        expect(fixture.scheduledResults).toMatchObject([
+          { status: "ok", outputText: "before restart" },
+          { status: "ok", outputText: "after restart: undefined" },
+        ]);
+        expect(JSON.stringify(await fixture.assistantOutputs())).toContain("after restart");
+        const [completed] = await fixture.readJobs();
+        expect(completed).toMatchObject({
+          enabled: false,
+          state: {
+            pluginCommandRuns: 2,
+            pluginCommandBinding: {
+              hostProcessId: "restarted-gateway-1",
+              pluginIncarnation: fixture.pluginIncarnation(),
+            },
+          },
+        });
+        await restartGateway(fixture);
+        await expect(fixture.cron.run(id, "force")).resolves.toMatchObject({ ran: false });
+        expect(fixture.handler).toHaveBeenCalledTimes(1);
+        expect(fixture.scheduledResults).toHaveLength(2);
+      });
+    },
+  );
 
   it("never resurrects a schedule cancelled before the restart", async () => {
     await withCommandPlugin(async (fixture) => {
@@ -171,16 +179,14 @@ describe("requester-admitted scheduled commands across a Gateway restart", () =>
       revoke(fixture);
       const inputs = await fixture.userInputs();
       await fixture.cron.run(id, "force");
-      // The claim re-armed it; the occurrence's own requester restoration refused it.
       expect(fixture.scheduledResults[1]).toMatchObject({
         status: "error",
-        error: expect.stringMatching(/operator authority/i),
+        error: expect.stringMatching(/^I did not (start this request|run this automation)\./),
         executionStarted: false,
       });
       expect((await fixture.readJobs())[0]?.state.pluginCommandBinding?.hostProcessId).toBe(
         "restarted-gateway-1",
       );
-      // Refused before the command or its input is accepted.
       expect(fixture.handler).not.toHaveBeenCalled();
       expect(await fixture.userInputs()).toEqual(inputs);
     });
@@ -195,7 +201,6 @@ describe("requester-admitted scheduled commands across a Gateway restart", () =>
       },
     ],
     [
-      // The same plugin ID, location and version, but different code.
       "changed",
       true,
       async (_cfg, pluginDir) => {
@@ -217,46 +222,14 @@ describe("requester-admitted scheduled commands across a Gateway restart", () =>
         const id = await createContinuation(fixture);
         fixture.handler.mockClear();
         await restartGateway(fixture, change);
-        // A changed plugin loads, but a new instance whose code no longer matches the schedule.
         expect(fixture.pluginIncarnation() !== undefined).toBe(loaded);
         await fixture.cron.run(id, "force");
-        expect(fixture.handler).not.toHaveBeenCalled();
-        expect(fixture.scheduledResults).toEqual([]);
-        // The claim retired it without spending an attempt.
-        const [retired] = await fixture.readJobs();
-        expect(retired).toMatchObject({ enabled: false, state: { pluginCommandRuns: 0 } });
+        await expectRetired(fixture);
       });
     },
   );
 
   describe("core-bundled plugins", () => {
-    it("re-arms a schedule onto the same build after the restart", async () => {
-      await withBundledCommandPlugin(async (fixture) => {
-        const id = await acceptAndRunOnce(fixture);
-        // The loaded build is the code identity of host-owned bundled modules.
-        const [accepted] = await fixture.readJobs();
-        expect(accepted?.state.pluginCommandBinding?.sourceDigest).toMatch(/^bundled-build:/u);
-        const original = fixture.pluginIncarnation();
-        await restartGateway(fixture);
-        expect(fixture.pluginIncarnation()).toBeDefined();
-        expect(fixture.pluginIncarnation()).not.toBe(original);
-        fixture.handler.mockImplementation(() => ({ text: "after restart" }));
-        await expect(fixture.cron.run(id, "force")).resolves.toMatchObject({ ok: true, ran: true });
-        expect(fixture.handler).toHaveBeenCalledTimes(1);
-        expect(fixture.scheduledResults).toMatchObject([
-          { status: "ok", outputText: "before restart" },
-          { status: "ok", outputText: "after restart" },
-        ]);
-        expect((await fixture.readJobs())[0]).toMatchObject({
-          enabled: false,
-          state: {
-            pluginCommandRuns: 2,
-            pluginCommandBinding: { hostProcessId: "restarted-gateway-1" },
-          },
-        });
-      });
-    });
-
     it.each([
       [
         "upgraded or downgraded to another build",
@@ -266,7 +239,6 @@ describe("requester-admitted scheduled commands across a Gateway restart", () =>
         },
       ],
       [
-        // An explicit UI build ID repeats across builds; the build time does not.
         "rebuilt under the same explicit build ID",
         () => {
           loadedBuild.builtAt = "2026-10-22T00:05:00.000Z";
@@ -287,14 +259,7 @@ describe("requester-admitted scheduled commands across a Gateway restart", () =>
           fixture.handler.mockClear();
           await restartGateway(fixture, change);
           await fixture.cron.run(id, "force");
-          expect(fixture.handler).not.toHaveBeenCalled();
-          expect(fixture.scheduledResults).toEqual([]);
-          // The claim retired it without spending an attempt.
-          expect((await fixture.readJobs())[0]).toMatchObject({
-            enabled: false,
-            state: { pluginCommandRuns: 0 },
-          });
-          // Returning to the accepting build and plugin later does not revive it.
+          await expectRetired(fixture);
           await restartGateway(fixture, (cfg) => {
             loadedBuild.buildId = acceptedBuild.buildId;
             loadedBuild.builtAt = acceptedBuild.builtAt;
@@ -308,7 +273,6 @@ describe("requester-admitted scheduled commands across a Gateway restart", () =>
     );
 
     it("keeps a schedule process-lifetime when the process loaded no build record", async () => {
-      // A source run has no build ID, so bundled code there has no sound identity.
       await withBundledCommandPlugin(async (fixture) => {
         const id = await createContinuation(fixture);
         fixture.handler.mockClear();

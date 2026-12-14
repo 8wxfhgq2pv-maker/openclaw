@@ -32,8 +32,12 @@ const PROXY_KEYS = [
 const tempDirs = useAutoCleanupTempDirTracker(afterEach);
 const closers: Array<() => Promise<void> | void> = [];
 const execFileAsync = promisify(execFile);
+function writeCa() {
+  const file = path.join(tempDirs.make("openclaw-slack-ca-"), "ca.pem");
+  writeFileSync(file, PROXY_FIXTURE_CERTIFICATE);
+  return file;
+}
 
-// Resolve the installed SDK dependency without Bun's bare-undici builtin alias.
 type SocketModeUndici = typeof import("undici");
 function loadSocketModeUndici(): SocketModeUndici {
   const requireFromTest = createRequire(import.meta.url);
@@ -156,7 +160,6 @@ async function echoThroughTrustedChildProcess(options: {
       signal: options.signal,
     },
   );
-  // An abort rejects execFile before the child closes; join it before fixture teardown.
   const closed = new Promise<void>((resolve) => {
     completed.child.once("close", () => resolve());
   });
@@ -165,7 +168,6 @@ async function echoThroughTrustedChildProcess(options: {
   return JSON.parse(stdout) as { ok: true; echoed: string };
 }
 
-// Open a WebSocket the way @slack/socket-mode 3 does and report the outcome.
 function echoThroughSocketModeWebSocket(
   url: string,
   dispatcher: unknown,
@@ -233,16 +235,13 @@ describe("slack socket mode dispatcher", () => {
   it("opens a trusted wss target through HTTPS_PROXY", async ({ signal }) => {
     const proxy = await startConnectProxy();
     const target = await startEchoWebSocketServer({ tls: true });
-    const dir = tempDirs.make("openclaw-slack-target-ca-");
-    const targetCaFile = path.join(dir, "ca.pem");
-    writeFileSync(targetCaFile, PROXY_FIXTURE_CERTIFICATE);
     process.env.HTTPS_PROXY = proxy.url;
 
     await expect(
       echoThroughTrustedChildProcess({
         proxyUrl: proxy.url,
         signal,
-        targetCaFile,
+        targetCaFile: writeCa(),
         targetUrl: target,
       }),
     ).resolves.toEqual({ ok: true, echoed: "hello" });
@@ -252,9 +251,6 @@ describe("slack socket mode dispatcher", () => {
   it("trusts an HTTPS CONNECT proxy only after the managed proxy CA is configured", async () => {
     const proxy = await startConnectProxy({ tls: true });
     const target = await startEchoWebSocketServer();
-    const dir = tempDirs.make("openclaw-slack-proxy-ca-");
-    const proxyCaFile = path.join(dir, "ca.pem");
-    writeFileSync(proxyCaFile, PROXY_FIXTURE_CERTIFICATE);
     process.env.HTTP_PROXY = proxy.url;
 
     await withDispatchers(async ({ socketMode }) => {
@@ -265,7 +261,7 @@ describe("slack socket mode dispatcher", () => {
     });
 
     process.env.OPENCLAW_PROXY_ACTIVE = "1";
-    process.env.OPENCLAW_PROXY_CA_FILE = proxyCaFile;
+    process.env.OPENCLAW_PROXY_CA_FILE = writeCa();
     await withDispatchers(async ({ socketMode }) => {
       await expectEcho(target, socketMode);
       expect(proxy.secureConnections()).toBe(1);

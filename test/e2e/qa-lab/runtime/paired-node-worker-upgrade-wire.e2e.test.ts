@@ -38,6 +38,9 @@ const runtimeFiles = collectRuntimeImportClosure(process.cwd(), [
   "cli-invocation.mjs",
   "node-version.mjs",
   "node-sqlite.mjs",
+  "node-sqlite-capabilities.mjs",
+  "runtime-process-bootstrap.generated.mjs",
+  "runtime-process-scripts.generated.mjs",
   "node-runtime-update.mjs",
 ]);
 
@@ -82,7 +85,6 @@ describe("paired node worker Gateway upgrade wire", () => {
     async () => {
       const root = tempDirs.make("openclaw-paired-node-upgrade-");
       const runtimeRoot = path.join(root, "runtime");
-      // Each test owns its deployment bytes; a simulated rebuild must never rewrite shared dist.
       await fs.mkdir(runtimeRoot);
       await fs.cp(path.join(process.cwd(), "dist"), path.join(runtimeRoot, "dist"), {
         recursive: true,
@@ -93,8 +95,6 @@ describe("paired node worker Gateway upgrade wire", () => {
         path.join(runtimeRoot, "docs", "reference", "templates"),
         { recursive: true },
       );
-      // Dependency links stay on the installed tree, but plugin self-imports must use this
-      // Gateway's copied modules rather than creating another set of runtime singletons.
       const pluginRoot = path.join(runtimeRoot, "dist", "extensions");
       for (const plugin of await fs.readdir(pluginRoot, { withFileTypes: true })) {
         if (!plugin.isDirectory()) {
@@ -120,7 +120,7 @@ describe("paired node worker Gateway upgrade wire", () => {
         path.join(runtimeRoot, "node_modules"),
         "junction",
       );
-      const provider = await startPairedNodeWorkerLifecycleProvider([]);
+      const provider = await startPairedNodeWorkerLifecycleProvider(["UPGRADE-BEFORE"]);
       const published = await createPublishedWireWorkspace(root);
       let blockedUploads = 0;
       const unavailableTransfer = createServer((_request, response) => {
@@ -202,8 +202,6 @@ describe("paired node worker Gateway upgrade wire", () => {
         if (!remoteWorkspaceDir) {
           throw new Error("node placement omitted its workspace");
         }
-        await fs.writeFile(path.join(remoteWorkspaceDir, RESULT_FILE), RESULT_BYTES);
-        transferUnavailable = true;
         phase = "retaining the completed result during the upload outage";
         const runId = `paired-node-upgrade-before-${Date.now()}`;
         const started = await operator.request("chat.send", {
@@ -213,6 +211,10 @@ describe("paired node worker Gateway upgrade wire", () => {
           idempotencyKey: runId,
         });
         expect(started).toMatchObject({ runId, status: "started" });
+        await provider.waitForHeld("UPGRADE-BEFORE");
+        await fs.writeFile(path.join(remoteWorkspaceDir, RESULT_FILE), RESULT_BYTES);
+        transferUnavailable = true;
+        provider.release("UPGRADE-BEFORE");
         const firstTurn = await operator.request(
           "agent.wait",
           { runId, timeoutMs: PROOF_TIMEOUT_MS },
@@ -242,8 +244,6 @@ describe("paired node worker Gateway upgrade wire", () => {
         const operatorHelloBeforeRestart = operatorHelloCount;
         phase = "restarting the Gateway with the replacement build";
         await gateway.restartAfterStateMutation(async () => {
-          // An inert change in the owned fixture makes a genuinely different content-addressed
-          // worker artifact at the same package version and protocol, as a minor rebuild does.
           await fs.appendFile(
             path.join(runtimeRoot, "dist", "worker", "worker.mjs"),
             "\n// QA same-version rebuild\n",
@@ -281,13 +281,19 @@ describe("paired node worker Gateway upgrade wire", () => {
           deliver: false,
           idempotencyKey: continuation,
         });
-        const completed = await operator.request<{ status?: string }>(
-          "agent.wait",
-          {
-            runId: continuation,
-            timeoutMs: PROOF_TIMEOUT_MS,
+        const completionDeadline = Date.now() + PROOF_TIMEOUT_MS;
+        const continuationOperator = operator;
+        const completed = await vi.waitUntil(
+          async () => {
+            const timeoutMs = Math.max(0, completionDeadline - Date.now());
+            const result = await continuationOperator.request<{ status?: string }>(
+              "agent.wait",
+              { runId: continuation, timeoutMs },
+              { timeoutMs: timeoutMs + 5_000 },
+            );
+            return result.status === "pending" ? false : result;
           },
-          { timeoutMs: PROOF_TIMEOUT_MS + 5_000 },
+          { timeout: PROOF_TIMEOUT_MS, interval: 100 },
         );
         expect(completed, gateway.logs().slice(-12_000)).toMatchObject({ status: "ok" });
         const after = await describeSession(gateway);

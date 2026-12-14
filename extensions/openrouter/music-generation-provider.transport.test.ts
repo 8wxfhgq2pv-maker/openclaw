@@ -1,4 +1,3 @@
-// OpenRouter transport tests cover real provider-http request policy enforcement.
 import "openclaw/plugin-sdk/compiled-subprocess-testing";
 import { createServer, type Server } from "node:http";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -46,20 +45,9 @@ async function startPrivateMusicServer(): Promise<{
   };
 }
 
-async function closeOpenServers() {
-  await Promise.all(
-    openServers.splice(0).map(
-      (server) =>
-        new Promise<void>((resolve, reject) => {
-          server.close((error) => (error ? reject(error) : resolve()));
-        }),
-    ),
-  );
-}
-
 describe("openrouter music generation provider transport", () => {
   afterEach(async () => {
-    await closeOpenServers();
+    await Promise.all(openServers.splice(0).map((server) => server[Symbol.asyncDispose]()));
   });
 
   it("denies private destinations even when the configured request policy opts in", async () => {

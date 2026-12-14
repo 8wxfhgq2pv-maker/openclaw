@@ -18,6 +18,7 @@ import {
 import { build } from "tsdown";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { createStateSchemaInlinePlugin } from "../../../scripts/lib/state-schema-inline-plugin.mjs";
+import { isProcessAlive } from "../../test-support/process.test-support.js";
 import { encodeOnePasswordSecretId } from "../onepassword-secret-id.js";
 import { createTrustedNodeFixture } from "./trusted-node.test-support.js";
 
@@ -32,8 +33,6 @@ const sourceStaticAssetPaths = [
 const manifestPath = fileURLToPath(new URL("../openclaw.plugin.json", import.meta.url));
 const packagePath = fileURLToPath(new URL("../package.json", import.meta.url));
 const rootTsconfigPath = path.resolve("tsconfig.json");
-// The manifest test reads the production source; the timeout-only staged executable needs a
-// shorter deadline to prove cleanup without sleeping for the production seven seconds.
 const TEST_OP_READ_TIMEOUT_MS = process.platform === "win32" ? 5_000 : 1_500;
 const secretId = "op://Engineering/OpenRouter/apiKey";
 const serviceToken = "not-a-real-service-account-token";
@@ -66,8 +65,6 @@ beforeAll(async () => {
   }
   timeoutResolverPath = path.join(stagedResolverRoot, "onepassword-timeout-resolver.js");
   fs.writeFileSync(timeoutResolverPath, timeoutResolverSource);
-  // Build the real SDK once; each request still gets a fresh process and real op execution.
-  // Keep native dependencies external and use the production schema-asset transform.
   const compiledRoot = path.join(stagedResolverRoot, "compiled");
   await build({
     config: false,
@@ -78,15 +75,12 @@ beforeAll(async () => {
     outExtensions: () => ({ js: ".js" }),
     dts: false,
     deps: {
-      neverBundle: true,
       alwaysBundle: [/^openclaw\//, /^@openclaw\/(?!fs-safe(?:\/|$))/],
     },
     plugins: [createStateSchemaInlinePlugin()],
   });
   resolverPath = path.join(compiledRoot, path.basename(resolverPath));
   timeoutResolverPath = path.join(compiledRoot, path.basename(timeoutResolverPath));
-  // The fake op paths remain per-test; only their trusted Node interpreter is shared.
-  // Re-copying the runtime does not strengthen path-ownership coverage.
   trustedNodeRoot = fs.mkdtempSync(path.join(os.tmpdir(), "openclaw-1password-node-"));
   trustedNodePath = createTrustedNodeFixture(trustedNodeRoot);
 });
@@ -140,15 +134,6 @@ async function expectExited(pid: number) {
       interval: 10,
     })
     .toBe("exited");
-}
-
-function isProcessAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
 }
 
 function runResolver(params: {
@@ -207,7 +192,6 @@ function workspace() {
 
 beforeEach(() => {
   fixtureWorkspace = workspace();
-  // Executable fixtures can become unsafe; keep the token's parent independently trusted.
   stateWorkspace = workspace();
 });
 
@@ -413,7 +397,6 @@ setInterval(() => {}, 1000);
 `;
         fs.writeFileSync(path.join(tempDir, "read"), opBody);
       } else {
-        // Executable trust validation requires the literal shebang path to be canonical.
         const shellPath = fs.realpathSync("/bin/sh");
         const descendantPath = path.join(tempDir, "descendant.mjs");
         opPath = path.join(tempDir, "op");
@@ -435,8 +418,6 @@ while true; do sleep 1; done
       });
       let descendantPid: number | undefined;
       try {
-        // The PID record precedes the receipt, but the resolver's exit uses another pipe.
-        // If exit wins, the durable record still proves SIGTERM immunity was installed.
         await withinTest(
           Promise.race([
             receipts.waitFor(descendantPidPath, "ready"),
@@ -457,7 +438,6 @@ while true; do sleep 1; done
         expectError(result, `op read timed out after ${TEST_OP_READ_TIMEOUT_MS}ms.`);
         await expectExited(pid);
       } finally {
-        // Join resolver-owned cleanup even when the test aborts before readiness arrives.
         await resultPromise;
         if (descendantPid === undefined && fs.existsSync(descendantPidPath)) {
           descendantPid = Number(fs.readFileSync(descendantPidPath, "utf8"));

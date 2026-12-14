@@ -7,7 +7,7 @@ import { mock } from "node:test";
 import { setTimeout as delay, setImmediate as nextTurn } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
-import { normalizeTranscriptJsonValue } from "../../src/config/sessions/transcript-json.js";
+import { normalizeTranscriptJsonValue } from "../../src/config/sessions/transcript-json-normalize.js";
 import { parseStrictIntegerOption } from "../lib/strict-integer-option.ts";
 
 const { values } = parseArgs({
@@ -91,6 +91,7 @@ if (values.lifecycle) {
   measure = (streamContext) => {
     const callId = `synthetic-${sequence++}`;
     const lifecycle = createModelLifecycle({
+      modelReasoning: false,
       ctx: {
         runId: callId,
         provider: "synthetic",
@@ -113,7 +114,6 @@ if (values.lifecycle) {
   };
 }
 function verifyStats(stats: ReturnType<typeof measure>) {
-  // Default listeners need lifecycle facts, not prompt sizes. Baseline still produces them.
   if (stats !== undefined || !values.lifecycle) {
     assert.deepEqual(stats, expected);
   }
@@ -126,7 +126,6 @@ const coldUsed = process.cpuUsage(coldCpu);
 verifyStats(coldStats);
 verifyStats(measure(context));
 
-// Count payload traversal independently of timing and allocation instrumentation.
 let payloadVisits = 0;
 const nativeStringify = JSON.stringify;
 const stringify = mock.method(JSON, "stringify", (value: unknown, replacer: unknown) => {
@@ -146,15 +145,14 @@ try {
   stringify.mock.restore();
 }
 
-// Count record creation separately so instrumentation is outside the profiles.
 const records = new WeakSet<object>();
 // oxlint-disable-next-line typescript/unbound-method -- The probe forwards the original receiver.
-const originalSet = Map.prototype.set;
+const originalSet = WeakMap.prototype.set;
 let newRecords = 0;
 const set = mock.method(
-  Map.prototype,
+  WeakMap.prototype,
   "set",
-  function (this: Map<unknown, unknown>, key: unknown, value: unknown) {
+  function (this: WeakMap<object, unknown>, key: object, value: unknown) {
     if (typeof value === "object" && value !== null && "text" in value && "chars" in value) {
       if (!records.has(value)) {
         newRecords++;
@@ -263,7 +261,6 @@ if (!global.gc) {
 const inspector = new Session();
 inspector.connect();
 function ownerBytes(node: HeapProfiler.SamplingHeapProfileNode, owned = false): number {
-  // V8 can inline jsonLength into the prompt-stat owner after warmup.
   const underOwner =
     owned ||
     node.callFrame.functionName === "jsonLength" ||

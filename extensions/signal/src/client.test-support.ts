@@ -10,9 +10,7 @@ export function useSignalHttpServer() {
     await Promise.all(
       servers.splice(0).map(async (server) => {
         server.closeAllConnections();
-        await new Promise<void>((resolve, reject) => {
-          server.close((error) => (error ? reject(error) : resolve()));
-        });
+        await server[Symbol.asyncDispose]();
       }),
     );
   });
@@ -32,7 +30,6 @@ export function useSignalHttpServer() {
   };
 }
 
-// Each transport supplies its real wire fixture; only the shared authority interleaving lives here.
 export async function expectPreparedHandoff(
   revoked: boolean,
   setup: (gate: {
@@ -90,6 +87,7 @@ export async function expectPreparedHandoff(
     if (!revoked) {
       await arrived.promise;
       expect(settled).toBe(false);
+      caller.abort(failure);
       response.resolve();
     }
     expect(await sending).toEqual(revoked ? { error: failure } : { value: fixture.result });

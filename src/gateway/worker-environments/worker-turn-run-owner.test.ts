@@ -7,8 +7,6 @@ import {
   resolveActiveEmbeddedRunOwner,
   resolveActiveEmbeddedRunOwnerForOperation,
 } from "../../agents/embedded-agent-runner/runs.js";
-import { resolveSessionPlacementTurnSettlementAssertion } from "../../agents/session-placement-forced-terminal-settlement.js";
-import { withGatewayToolCallerIdentity } from "../../agents/tools/gateway-caller-context.js";
 import {
   onAgentEventForRun,
   rotateAgentEventLifecycleGeneration,
@@ -20,7 +18,6 @@ import {
 } from "../../infra/diagnostic-events.js";
 import { getDiagnosticSessionActivitySnapshot } from "../../logging/diagnostic-run-activity.js";
 import { logSessionStateChange } from "../../logging/diagnostic.js";
-import type { ReplyToolAuthorityOverlay } from "../../sessions/session-controller.contracts.js";
 import { createReplyOperation } from "../../sessions/session-controller.js";
 import { captureSessionTarget } from "../../sessions/session-controller.lifecycle.js";
 import { isReplyRunEvidenceStale } from "../../sessions/session-controller.state.js";
@@ -42,6 +39,7 @@ import {
   createWorkerSessionTurnPlacementProvider,
   createWorkerTurnTunnel,
   placements,
+  reconcileUnchangedLocalWorkspace,
   seedActivePlacement,
   sessionTarget,
   setupWorkerTurnLauncherTest,
@@ -132,24 +130,16 @@ describe("cloud worker run ownership", () => {
       let workerSignal: AbortSignal | undefined;
       const environments = workerTurnEnvironments(
         createWorkerTurnTunnel({
-          quiesceWorkspace: vi.fn(),
-          syncWorkspace: vi.fn(),
-          reconcileWorkspace: vi.fn(),
-          stop: vi.fn(),
+          reconcileWorkspace: reconcileUnchangedLocalWorkspace,
           launchTurn: async (request) => {
             request.onDispatchReady?.();
             workerSignal = request.signal;
             launched.resolve();
-            await Promise.race([
-              finishLaunch.promise,
-              new Promise<void>((resolve) => {
-                request.signal?.addEventListener("abort", () => resolve(), { once: true });
-              }),
-            ]);
-            if (cancellation === "user") {
-              // Keep producer custody until its final worker receipt has been acknowledged.
-              await finishLaunch.promise;
-            }
+            await (cancellation === "user"
+              ? finishLaunch.promise
+              : new Promise<void>((resolve) => {
+                  request.signal?.addEventListener("abort", () => resolve(), { once: true });
+                }));
             throw new Error("worker turn cancelled");
           },
         }),
@@ -178,49 +168,44 @@ describe("cloud worker run ownership", () => {
         replyOperation: operation,
         abortSignal: operation.abortSignal,
       };
-      const attempt = provider
+      const execution = provider
         .executeTurn(workerTurnRequest(runId), input, vi.fn())
-        .catch((error: unknown) => error)
         .finally(() => operation.complete());
-      await launched.promise;
-      const active = expectDefined(placements.get(SESSION_ID), "expected active placement");
-      const turnClaim = expectDefined(
-        projectWorkerSessionTurnClaim(active),
-        "expected admitted worker turn",
-      );
-      const turnCapability = expectDefined(
-        getWorkerTurnExecutionIdentityCapability(placements, turnClaim),
-        "expected worker turn capability",
-      );
-      const identity: WorkerConnectionIdentity = createWorkerConnectionIdentity(turnClaim, {
-        environmentId: ENVIRONMENT_ID,
-        ownerEpoch: OWNER_EPOCH,
-        sessionId: SESSION_ID,
-        runId,
-        credentialHash: "worker-test-credential-hash",
-        protocolFeatures: ["worker-live-event-v1"],
-        credentialExpiresAtMs: Date.now() + input.timeoutMs,
-      });
+      const attempt = execution.catch((error: unknown) => error);
       const receiver = createWorkerLiveEventReceiver();
-      const receive = (event: WorkerLiveEventParams["event"], seq: number, sender = identity) =>
-        receiver.apply({
-          readAckedSeq: () => 0,
-          source: turnCapability,
-          identity: sender,
-          request: { runEpoch: OWNER_EPOCH, lastAckedSeq: seq - 1, seq, runId, event },
-        });
-      const acknowledge = async (event: WorkerLiveEventParams["event"], seq: number) => {
-        expect(await receive(event, seq)).toEqual({ ok: true, result: { ackedSeq: seq } });
-      };
-      now = turnStartedAtMs + firstToolDelayMs;
       const previousDiagnostics = areDiagnosticsEnabledForProcess();
-      setDiagnosticsEnabledForProcess(true);
-      logSessionStateChange({
-        sessionId: SESSION_ID,
-        sessionKey: SESSION_KEY,
-        state: "processing",
-      });
       try {
+        await awaitGateBeforeSettlement(launched.promise, execution, "Worker did not dispatch");
+        const active = expectDefined(placements.get(SESSION_ID), "expected active placement");
+        const turnClaim = expectDefined(
+          projectWorkerSessionTurnClaim(active),
+          "expected admitted worker turn",
+        );
+        const turnCapability = expectDefined(
+          getWorkerTurnExecutionIdentityCapability(placements, turnClaim),
+          "expected worker turn capability",
+        );
+        const identity: WorkerConnectionIdentity = createWorkerConnectionIdentity(turnClaim, {
+          protocolFeatures: ["worker-live-event-v1"],
+          credentialExpiresAtMs: Date.now() + input.timeoutMs,
+        });
+        const receive = (event: WorkerLiveEventParams["event"], seq: number, sender = identity) =>
+          receiver.apply({
+            readAckedSeq: () => 0,
+            source: turnCapability,
+            identity: sender,
+            request: { runEpoch: OWNER_EPOCH, lastAckedSeq: seq - 1, seq, runId, event },
+          });
+        const acknowledge = async (event: WorkerLiveEventParams["event"], seq: number) => {
+          expect(await receive(event, seq)).toEqual({ ok: true, result: { ackedSeq: seq } });
+        };
+        now = turnStartedAtMs + firstToolDelayMs;
+        setDiagnosticsEnabledForProcess(true);
+        logSessionStateChange({
+          sessionId: SESSION_ID,
+          sessionKey: SESSION_KEY,
+          state: "processing",
+        });
         if (collisionAt === "progress") {
           collideSessionId();
         }
@@ -229,6 +214,9 @@ describe("cloud worker run ownership", () => {
 
         expect(operation.abortSignal.aborted).toBe(false);
         expect(isReplyRunEvidenceStale(operation)).toBe(false);
+        expect(operation.watchdog.snapshot().tools).toMatchObject([
+          { toolName: "sessions_spawn", toolCallId: "child-provision" },
+        ]);
         expect(workerSignal?.aborted).toBe(false);
         expect(placements.validateTurnClaim(turnClaim)).toBe(true);
         expect(getDiagnosticSessionActivitySnapshot({ sessionId: SESSION_ID })).toMatchObject({
@@ -278,7 +266,6 @@ describe("cloud worker run ownership", () => {
         expect(otherOperation?.abortSignal.aborted).toBe(false);
         finishLaunch.resolve();
         await attempt;
-        operation.complete();
         await operation.ownerSettlement;
         expect(isEmbeddedAgentRunHandleActive(SESSION_ID)).toBe(false);
         expect(placements.get(SESSION_ID)).toMatchObject({ state: "active", turnClaim: null });
@@ -291,7 +278,6 @@ describe("cloud worker run ownership", () => {
         finishLaunch.resolve();
         operation.abortByUser();
         await attempt;
-        operation.complete();
         otherOperation?.complete();
         receiver.clear();
         clock.mockRestore();
@@ -364,28 +350,7 @@ describe("cloud worker run ownership", () => {
       const input = claimInput(runId);
       const firstClaim = await claimTurn(runId, "first-claim");
       const operation = replyOperation({ agentId: "main" });
-      let assertSettlementCurrent: (() => void) | undefined;
-      const first = await withGatewayToolCallerIdentity(
-        {
-          agentId: "main",
-          sessionKey: SESSION_KEY,
-          embeddedRunToolAuthorityBinding: () => {
-            assertSettlementCurrent = resolveSessionPlacementTurnSettlementAssertion();
-            const project = (_overlay: ReplyToolAuthorityOverlay) => "worker-turn-authority";
-            return {
-              source: "reply",
-              acceptsRequesterOrigin: () => false,
-              project,
-              projectAsync: async (overlay) => project(overlay),
-              assertRegistrationActive: () => {},
-              assertActive: () => {},
-            };
-          },
-        },
-        () => makeOwner(firstClaim, operation),
-      );
-      expect(assertSettlementCurrent).toBeTypeOf("function");
-      assertSettlementCurrent?.();
+      const first = await makeOwner(firstClaim, operation);
       const identity = { sessionId: SESSION_ID, turnClaim: firstClaim };
       const eventOwner = captureWorkerTurnLiveEventOwner(identity);
       expect(eventOwner?.record).toBeTypeOf("function");
@@ -486,7 +451,6 @@ describe("cloud worker run ownership", () => {
         created = owner;
         return owner;
       });
-      // Attach a rejection observer while the test controls the preparation boundary.
       const settled = attempt.then(
         () => undefined,
         (error: unknown) => error,

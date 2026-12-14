@@ -3,6 +3,7 @@ import path from "node:path";
 import { expect, it } from "vitest";
 import { createDeferred } from "../../../test/helpers/promise.ts";
 import type { ChatHost } from "../pages/chat/chat-send-contract.ts";
+import { mediaTicketPayload } from "../test-helpers/control-ui-attachment-fixtures.ts";
 import { takeControlUiElementScreenshot } from "../test-helpers/control-ui-e2e-screenshot.ts";
 import {
   createChatFlowE2eSuite,
@@ -47,11 +48,7 @@ suite.define(() => {
       await route.fulfill(
         metadata
           ? {
-              json: {
-                available: true,
-                mediaTicket: "stable-image-ticket",
-                mediaTicketExpiresAt: new Date(Date.now() + 5 * 60_000).toISOString(),
-              },
+              json: mediaTicketPayload("stable-image-ticket", 5 * 60_000),
             }
           : { contentType: "image/png", body: imageBytes },
       );
@@ -76,7 +73,7 @@ suite.define(() => {
 
     try {
       await page.goto(`${suite.server.baseUrl}chat`);
-      await gateway.waitForRequest("chat.startup");
+      await gateway.waitForRequest("sessions.messages.subscribe", { match: { key: sessionKey } });
       await page.locator(".agent-chat__composer-combobox textarea").fill(prompt);
       await page.locator(".agent-chat__file-input").setInputFiles({
         name: "stable-preview.png",
@@ -136,8 +133,6 @@ suite.define(() => {
       const expectImageStillVisible = async (stage: string) => {
         expect(await displayed.evaluate((image) => image.isConnected)).toBe(true);
         expect(await userImage.count()).toBe(1);
-        // Native pending sources may report zero dimensions while the browser
-        // still paints the current decoded image. Compare the actual pixels.
         expect(await takeControlUiElementScreenshot(page, userImage, [userImage]), stage).toEqual(
           initialPixels,
         );
@@ -188,7 +183,6 @@ suite.define(() => {
         reason: "send",
       });
       await gateway.waitForRequest("chat.history", { after: histories });
-      // Custody starts the canonical media read while the send acknowledgment is held.
       await expect.poll(() => requested.has("metadata")).toBe(true);
       await expectImageStillVisible("02-custody");
       await gateway.resolveDeferred("chat.send", { runId, status: "started" });
@@ -202,7 +196,6 @@ suite.define(() => {
         },
         { runId },
       );
-      // Refresh canonical history independently of the held message event.
       const refreshes = (await gateway.getRequests("chat.history")).length;
       await gateway.deferNext("chat.history");
       await gateway.emitGatewayEvent("sessions.changed", {

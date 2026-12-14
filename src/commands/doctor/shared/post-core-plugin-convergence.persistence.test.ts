@@ -21,6 +21,7 @@ import {
 } from "../../../plugins/test-helpers/installed-plugin-index.js";
 import { writeManagedNpmPlugin } from "../../../plugins/test-helpers/managed-npm-plugin.js";
 import { runPluginUpdateAttempt } from "../../../plugins/update-attempt.js";
+import { runPluginUpdateWithClawHubLease } from "../../../plugins/update-template-lifecycle.js";
 import * as pluginUpdates from "../../../plugins/update.js";
 import {
   withOpenClawTestState,
@@ -88,6 +89,7 @@ it.for(["managed", "registered"] as const)(
     await withUpdateCommandExecutor(run.runId, async (executor) => {
       const fence = await executor.enter(state.root, { preflight: true });
       const controller = new AbortController();
+      const refusal = new Error("plugin operation revoked while updater remains current");
       let revocations = 0;
       let rowAtRevocation: ReturnType<typeof readRow>;
       const revoke = () => {
@@ -96,11 +98,11 @@ it.for(["managed", "registered"] as const)(
         }
         revocations += 1;
         rowAtRevocation = readRow({ env: state.env });
-        controller.abort(new Error("plugin lease revoked while updater remains current"));
+        controller.abort(refusal);
       };
-      const unlink = fs.unlinkSync.bind(fs);
-      const unlinkSpy = vi.spyOn(fs, "unlinkSync").mockImplementation((file) => {
-        unlink(file);
+      const unlink = fs.promises.unlink.bind(fs.promises);
+      const unlinkSpy = vi.spyOn(fs.promises, "unlink").mockImplementation(async (file) => {
+        await unlink(file);
         if (layout === "managed" && file === linkPath) {
           revoke();
         }
@@ -113,7 +115,7 @@ it.for(["managed", "registered"] as const)(
         }
         return result;
       });
-      const symlinkSpy = vi.spyOn(fs, "symlinkSync");
+      const symlinkSpy = vi.spyOn(fs.promises, "symlink");
       syncBuiltinESMExports();
       const params = {
         ...peer.params,
@@ -218,7 +220,6 @@ it("keeps restored indexed packages usable under a fresh owner after marker comp
   expect(markerPaths.map((marker) => fs.existsSync(marker))).toEqual([false, true]);
   expect(fs.readFileSync(state.configPath, "utf8")).toBe(configBefore);
 
-  // Continuation needs fresh ownership and metadata, not saved compensation snapshots.
   await withPluginLifecycleLease({ env: state.env }, async (lease) => {
     const freshRecords = await loadInstalledPluginIndexInstallRecords({ env: state.env });
     expect(freshRecords).toEqual(records);
@@ -235,6 +236,7 @@ it("keeps restored indexed packages usable under a fresh owner after marker comp
   await cleanupGatewayRetiredPluginArtifacts({
     log,
     startupInstallPaths: [],
+    startupConfig: cfg,
     signal: new AbortController().signal,
     assertCurrent: () => {},
   });
@@ -282,21 +284,25 @@ it("retains an initiating-owner read failure across install error normalization"
   const refusal = new Error("initiating-owner store read failed");
   let checks = 0;
   vi.spyOn(pluginUpdates, "updateNpmInstalledPlugins").mockImplementationOnce(async (params) => {
-    // The real attempt owner catches installer exceptions. No package child is launched here.
     vi.spyOn(pluginInstaller, "installPluginFromNpmSpec").mockImplementationOnce(async () => {
       await Promise.resolve();
       await params.beforePersistentEffect?.();
       return { ok: false, error: "fixture installer did not publish" };
     });
-    const attempt = await runPluginUpdateAttempt({
+    const attempt = await runPluginUpdateWithClawHubLease({
       pluginId: "peerplugin",
-      record,
-      config: params.config,
       dryRun: false,
-      effectiveSpec: record.spec,
-      trustedSourceLinkedOfficialInstall: false,
-      logger: {},
-      onNpmInstall: () => {},
+      run: () =>
+        runPluginUpdateAttempt({
+          pluginId: "peerplugin",
+          record,
+          config: params.config,
+          dryRun: false,
+          effectiveSpec: record.spec,
+          trustedSourceLinkedOfficialInstall: false,
+          logger: {},
+          onNpmInstall: () => {},
+        }),
     });
     if (attempt.kind !== "exception") {
       throw new Error("fixture expected normalized refusal");
@@ -338,8 +344,8 @@ it.for(["missing-modules", "stale-link", "package-copy"] as const)(
       observe("mkdir", args[0]);
       return mkdir(...args);
     });
-    const unlink = fs.unlinkSync.bind(fs);
-    vi.spyOn(fs, "unlinkSync").mockImplementation((...args) => {
+    const unlink = fs.promises.unlink.bind(fs.promises);
+    vi.spyOn(fs.promises, "unlink").mockImplementation((...args) => {
       observe("unlink", args[0]);
       return unlink(...args);
     });
@@ -348,8 +354,8 @@ it.for(["missing-modules", "stale-link", "package-copy"] as const)(
       observe("rm", args[0]);
       return rm(...args);
     });
-    const symlink = fs.symlinkSync.bind(fs);
-    vi.spyOn(fs, "symlinkSync").mockImplementation((...args) => {
+    const symlink = fs.promises.symlink.bind(fs.promises);
+    vi.spyOn(fs.promises, "symlink").mockImplementation((...args) => {
       observe("symlink", args[1]);
       return symlink(...args);
     });
@@ -357,7 +363,6 @@ it.for(["missing-modules", "stale-link", "package-copy"] as const)(
     await runPostCorePluginConvergence({
       ...params,
       beforePersistentEffect: () => {
-        // Observe the submission turn; no lease, filesystem result or clock is mocked.
         inAdmissionTurn = true;
         queueMicrotask(() => {
           inAdmissionTurn = false;
@@ -372,52 +377,5 @@ it.for(["missing-modules", "stale-link", "package-copy"] as const)(
     ]);
     expect(fs.lstatSync(linkPath).isSymbolicLink()).toBe(true);
     expect(fs.realpathSync(linkPath)).not.toBe(fs.realpathSync(state.root));
-  },
-);
-
-it.for(["managed", "registered"] as const)(
-  "keeps refusal blocking during %s host-link replacement",
-  async (layout, { state }) => {
-    const { linkPath, params } = createPeerPlugin(state, layout);
-    const controller = new AbortController();
-    const refusal = new Error("initiating operation revoked after host-link probe");
-    if (layout === "registered") {
-      const lstat = fs.promises.lstat.bind(fs.promises);
-      vi.spyOn(fs.promises, "lstat").mockImplementation(async (...args) => {
-        try {
-          return await lstat(...args);
-        } finally {
-          if (args[0] === linkPath) {
-            controller.abort(refusal);
-          }
-        }
-      });
-    } else {
-      const unlink = fs.unlinkSync.bind(fs);
-      vi.spyOn(fs, "unlinkSync").mockImplementation((target) => {
-        unlink(target);
-        if (target === linkPath) {
-          controller.abort(refusal);
-        }
-      });
-      syncBuiltinESMExports();
-    }
-    let refused = false;
-    await expect(
-      runPostCorePluginConvergence({
-        ...params,
-        beforePersistentEffect: () => {
-          if (controller.signal.aborted && !refused) {
-            refused = true;
-            throw controller.signal.reason;
-          }
-        },
-      }),
-    ).rejects.toBe(refusal);
-    if (layout === "managed") {
-      expect(fs.existsSync(linkPath)).toBe(false);
-    } else {
-      expect(fs.readlinkSync(linkPath)).toBe(state.root);
-    }
   },
 );

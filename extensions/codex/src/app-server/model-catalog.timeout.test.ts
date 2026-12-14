@@ -41,7 +41,6 @@ describe("Codex catalog refresh deadline", () => {
     transport.request.mockReset().mockImplementation(async (method: string) => {
       if (method === "model/list") {
         modelRequestStarted.resolve();
-        // Native refresh fallback takes five seconds, plus response transit.
         await new Promise((resolve) => {
           setTimeout(resolve, 5_100);
         });
@@ -62,7 +61,7 @@ describe("Codex catalog refresh deadline", () => {
     const owner = createCodexAppServerModelCatalog("codex");
     const result = expect(owner.load(params, pluginConfig)).resolves.toEqual({
       entries: [expect.objectContaining({ id: model.id, nativeRuntime: "codex" })],
-      outcomes: [{ provider: "openai", status: "ready" }],
+      outcomes: [{ provider: "openai", status: "ready", modelAccessPrograms: [] }],
     });
     await advance();
     await result;

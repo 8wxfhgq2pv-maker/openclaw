@@ -8,10 +8,12 @@ import {
   type PromptCacheChange,
 } from "./prompt-cache-observability.js";
 import { preparePromptCacheHistory, type ProviderPromptState } from "./provider-prompt-state.js";
+import type { SystemPromptSeriesStatus } from "./session-prompt-state.js";
 
 type PromptCacheObservationStart = ReturnType<typeof beginPromptCacheObservation> & {
   requestIndex: number;
   messageCount: number;
+  systemPromptSeries?: SystemPromptSeriesStatus;
 };
 type PromptCacheSnapshot = PromptCacheObservationStart["snapshot"];
 
@@ -31,8 +33,11 @@ export type PromptCacheRequestObservation = {
   cacheRead?: number;
   cacheWrite?: number;
   previousCacheRead?: number;
+  previousCacheWrite?: number;
+  previousReusable?: number;
   requestGapMs?: number;
   providerPrefix?: string;
+  systemPromptSeries?: SystemPromptSeriesStatus;
   dropCause?: string;
   promptTokens?: number;
   responseId?: string;
@@ -43,12 +48,20 @@ export type PromptCacheRequestObservation = {
   };
 };
 
-/** Pairs foreground request inputs with completion usage before billing aggregation. */
+export function shouldWarnPromptCacheDrop(observation: PromptCacheRequestObservation): boolean {
+  return (
+    !observation.dropCause?.startsWith("unattributed:") ||
+    (observation.cacheRead === 0 &&
+      observation.previousCacheRead === 0 &&
+      (observation.previousCacheWrite ?? 0) > 0)
+  );
+}
+
 export function createPromptCacheRequestObserver(
   params: Omit<
     Parameters<typeof beginPromptCacheObservation>[0],
     "provider" | "modelId" | "modelApi" | "systemPrompt" | "tools" | "messages"
-  >,
+  > & { getSystemPromptSeries?: () => SystemPromptSeriesStatus | undefined },
   onObservation: (
     observation: PromptCacheRequestObservation,
     snapshot: PromptCacheSnapshot,
@@ -82,6 +95,7 @@ export function createPromptCacheRequestObserver(
         }),
         requestIndex,
         messageCount: context.messages.length,
+        systemPromptSeries: params.getSystemPromptSeries?.(),
       };
       onRequest?.(request);
       return request;
@@ -98,17 +112,19 @@ export function createPromptCacheRequestObserver(
       const providerPrefix = cacheBreak?.providerPrefix;
       const dropCause = !cacheBreak
         ? undefined
-        : cacheBreak.changes?.length
-          ? "tracked-input-change"
-          : !providerPrefix || providerPrefix === "unavailable"
-            ? "unattributed:provider-prompt-unavailable"
-            : providerPrefix === "prefix-match"
-              ? "provider-cache-reuse-lost:unchanged-prefix"
-              : providerPrefix.startsWith("continuation:")
-                ? "unattributed:continuation-wire-input"
-                : providerPrefix.startsWith("unverified-after:")
-                  ? "unattributed:bounded-prefix"
-                  : `provider-input-change:${providerPrefix}`;
+        : cacheBreak.changes?.some(({ code }) => code === "compaction")
+          ? "compaction"
+          : cacheBreak.changes?.length
+            ? "tracked-input-change"
+            : !providerPrefix || providerPrefix === "unavailable"
+              ? "unattributed:provider-prompt-unavailable"
+              : providerPrefix === "prefix-match"
+                ? "provider-cache-reuse-lost:unchanged-prefix"
+                : providerPrefix.startsWith("continuation:")
+                  ? "unattributed:continuation-wire-input"
+                  : providerPrefix.startsWith("unverified-after:")
+                    ? "unattributed:bounded-prefix"
+                    : `provider-input-change:${providerPrefix}`;
       const hasCacheTelemetry = usage?.cacheTelemetry?.state !== "unavailable";
       contextUsage =
         usage?.contextUsage?.state === "available"
@@ -125,8 +141,11 @@ export function createPromptCacheRequestObserver(
         messageCount: request.messageCount,
         broke: Boolean(cacheBreak),
         previousCacheRead: request.previousCacheRead ?? undefined,
+        previousCacheWrite: request.previousCacheWrite || undefined,
+        previousReusable: cacheBreak?.previousReusable,
         requestGapMs: request.requestGapMs,
         providerPrefix,
+        systemPromptSeries: request.systemPromptSeries,
         dropCause,
         requests: cacheBreak?.requests,
         promptTokens:

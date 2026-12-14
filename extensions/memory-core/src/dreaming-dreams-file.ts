@@ -2,14 +2,18 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { extractErrorCode } from "openclaw/plugin-sdk/error-runtime";
 import { replaceManagedMarkdownBlock } from "openclaw/plugin-sdk/memory-host-markdown";
+import { decodeUtf8Input } from "openclaw/plugin-sdk/runtime-doctor-migrations";
 import { readRegularFile, replaceFileAtomic } from "openclaw/plugin-sdk/security-runtime";
 import { truncateUtf16Safe } from "openclaw/plugin-sdk/text-utility-runtime";
 import { captureMemoryMutationAuthority } from "./memory-mutation-authority.js";
 import { getMemoryWorkspaceMaintenance } from "./memory-workspace-files.js";
 import { withMemoryWorkspaceLock } from "./memory-workspace-lock.js";
 import { readStore } from "./short-term-promotion-store.js";
+import { resolveWorkspaceCreationMode, type WorkspaceFileMode } from "./workspace-file-mode.js";
 
 export const DREAMS_FILENAMES = ["DREAMS.md", "dreams.md"] as const;
+export const FALLBACK_NARRATIVE =
+  "A memory trace surfaced, but details were unavailable in this run.";
 const DEEP_START_MARKER = "<!-- openclaw:dreaming:deep:start -->";
 const DEEP_END_MARKER = "<!-- openclaw:dreaming:deep:end -->";
 
@@ -53,7 +57,10 @@ export async function readDreamsFile(dreamsPath: string, workspaceDir?: string):
     return await files.readDreams(dreamsPath);
   }
   try {
-    return (await readRegularFile({ filePath: dreamsPath })).buffer.toString("utf-8");
+    return decodeUtf8Input(
+      (await readRegularFile({ filePath: dreamsPath })).buffer,
+      `DREAMS.md ${dreamsPath} (preserve the original and convert a copy to UTF-8 before retrying)`,
+    );
   } catch (err) {
     if (isEmptyDreamsReadError(err, extractErrorCode(err))) {
       return "";
@@ -84,19 +91,21 @@ export async function writeDreamsFileAtomic(
   dreamsPath: string,
   content: string,
   workspaceDir?: string,
+  workspaceFileMode?: WorkspaceFileMode,
 ): Promise<void> {
   const assertCurrent = captureMemoryMutationAuthority();
   assertCurrent?.();
   const files = workspaceDir ? getMemoryWorkspaceMaintenance(workspaceDir) : undefined;
   if (files) {
-    return await files.writeDreams(dreamsPath, content, assertCurrent);
+    return await files.writeDreams(dreamsPath, content, assertCurrent, workspaceFileMode);
   }
-  await fs.mkdir(path.dirname(dreamsPath), { recursive: true });
+  const mode = resolveWorkspaceCreationMode(workspaceFileMode);
   await assertSafeDreamsPath(dreamsPath);
   await replaceFileAtomic({
     filePath: dreamsPath,
     content,
-    mode: 0o600,
+    dirMode: "preserve",
+    mode,
     preserveExistingMode: true,
     tempPrefix: `${path.basename(dreamsPath)}.dreams`,
     throwOnCleanupError: true,
@@ -106,6 +115,7 @@ export async function writeDreamsFileAtomic(
 
 export async function updateDreamsFile<T>(params: {
   workspaceDir: string;
+  workspaceFileMode?: WorkspaceFileMode;
   updater: (
     existing: string,
     dreamsPath: string,
@@ -117,8 +127,6 @@ export async function updateDreamsFile<T>(params: {
         shouldWrite?: boolean;
       };
 }): Promise<T> {
-  // Read and replace under the purge owner's lock so an awaited diary update
-  // cannot write a pre-deletion file snapshot back over the scrubbed contents.
   return await withMemoryWorkspaceLock(params.workspaceDir, async () => {
     const dreamsPath = await resolveDreamsPath(params.workspaceDir);
     const existing = await readDreamsFile(dreamsPath, params.workspaceDir);
@@ -128,6 +136,7 @@ export async function updateDreamsFile<T>(params: {
         dreamsPath,
         content.endsWith("\n") ? content : `${content}\n`,
         params.workspaceDir,
+        params.workspaceFileMode,
       );
     }
     return result;
@@ -136,11 +145,13 @@ export async function updateDreamsFile<T>(params: {
 
 export async function updateDeepDreamsFile(params: {
   workspaceDir: string;
+  workspaceFileMode?: WorkspaceFileMode;
   bodyLines: string[];
 }): Promise<string> {
   const body = params.bodyLines.join("\n");
   return await updateDreamsFile({
     workspaceDir: params.workspaceDir,
+    workspaceFileMode: params.workspaceFileMode,
     updater: (existing, dreamsPath) => ({
       content: replaceManagedMarkdownBlock({
         original: existing,
@@ -170,10 +181,6 @@ function formatNarrativeDate(epochMs: number, timezone?: string): string {
     hour: "numeric",
     minute: "2-digit",
     hour12: true,
-    // Always include the timezone abbreviation so the reader knows which
-    // timezone the timestamp refers to.  Without this, users who haven't
-    // configured a timezone see bare times that look local but are actually
-    // UTC, causing confusion (see #65027).
     timeZoneName: "short",
   };
   return new Intl.DateTimeFormat("en-US", opts).format(new Date(epochMs));
@@ -184,10 +191,7 @@ function ensureDiarySection(existing: string): string {
     return existing;
   }
   const diarySection = `# Dream Diary\n\n${DIARY_START_MARKER}\n${DIARY_END_MARKER}\n`;
-  if (existing.trim().length === 0) {
-    return diarySection;
-  }
-  return diarySection + "\n" + existing;
+  return existing.trim().length === 0 ? diarySection : `${diarySection}\n${existing}`;
 }
 
 function replaceDiaryContent(existing: string, diaryContent: string): string {
@@ -234,8 +238,12 @@ function normalizeDiaryBlockBody(block: string): string {
 
 function isOptionalDiaryContextReadError(err: unknown): boolean {
   const code = extractErrorCode(err);
-  // Optional prompt context may omit unreadable diaries; updates must preserve the failure.
-  return code === "EACCES" || code === "EPERM" || isEmptyDreamsReadError(err, code);
+  return (
+    code === "EACCES" ||
+    code === "EPERM" ||
+    code === "ERR_INVALID_UTF8" ||
+    isEmptyDreamsReadError(err, code)
+  );
 }
 
 function readDiaryBlocks(existing: string): string[] | null {
@@ -250,7 +258,7 @@ function readDiaryBlocks(existing: string): string[] | null {
 function getDiaryContextEntries(existing: string): string[] {
   return (readDiaryBlocks(existing) ?? [])
     .map(normalizeDiaryBlockBody)
-    .filter((entry) => entry.length > 0);
+    .filter((entry) => entry.length > 0 && entry !== FALLBACK_NARRATIVE);
 }
 
 export async function readRecentDreamDiaryEntries(params: {
@@ -331,7 +339,6 @@ function formatBackfillDiaryDate(isoDay: string): string {
   }
   const [, year, month, day] = match;
   const opts: Intl.DateTimeFormatOptions = {
-    // Preserve the source iso day exactly; backfill labels should not drift by timezone.
     timeZone: "UTC",
     year: "numeric",
     month: "long",
@@ -357,6 +364,7 @@ function buildBackfillDiaryEntry(params: {
 
 export async function writeBackfillDiaryEntries(params: {
   workspaceDir: string;
+  workspaceFileMode?: WorkspaceFileMode;
   entries: Array<{
     isoDay: string;
     bodyLines: string[];
@@ -367,6 +375,7 @@ export async function writeBackfillDiaryEntries(params: {
 }): Promise<{ dreamsPath: string; written: number; replaced: number }> {
   return await updateDreamsFile({
     workspaceDir: params.workspaceDir,
+    workspaceFileMode: params.workspaceFileMode,
     updater: (existing, dreamsPath) => {
       const stripped = params.preserveExisting
         ? { updated: existing, removed: 0 }
@@ -429,6 +438,7 @@ export async function dedupeDreamDiaryEntries(params: {
 
 export async function appendNarrativeEntry(params: {
   workspaceDir: string;
+  workspaceFileMode?: WorkspaceFileMode;
   narrative: string;
   nowMs: number;
   timezone?: string;
@@ -439,6 +449,7 @@ export async function appendNarrativeEntry(params: {
   const entry = `\n---\n\n*${dateStr}*\n\n${params.narrative}\n`;
   return await updateDreamsFile<string | undefined>({
     workspaceDir: params.workspaceDir,
+    workspaceFileMode: params.workspaceFileMode,
     updater: async (existing, dreamsPath) => {
       const sourceKeys = params.sourceEntryKeys ?? [];
       const currentSources =
@@ -446,8 +457,6 @@ export async function appendNarrativeEntry(params: {
           ? (await readStore(params.workspaceDir, new Date(params.nowMs).toISOString())).entries
           : undefined;
       const currentDiary = new Set(getDiaryContextEntries(existing));
-      // The updater holds the purge lock. Model work ran outside it, so both
-      // staged inputs and prior diary quotes must survive until this commit.
       if (
         sourceKeys.some((key) => !currentSources?.[key]) ||
         params.recentDiaryEntries?.some((block) => !currentDiary.has(block))

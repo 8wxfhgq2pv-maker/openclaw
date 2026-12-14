@@ -20,8 +20,10 @@ import type { ReplyPayload } from "../types.js";
 import { deliverFollowupDecision, resolveFollowupDeliveryDecision } from "./followup-delivery.js";
 import { createDefaults, createTurn } from "./followup-delivery.test-helpers.js";
 import { collectRuntimeMetadata } from "./queue/delivery-context.js";
-import { STALLED_TURN_NOTICE_TEXT } from "./stalled-turn-recovery.js";
 import { createMockReplyOperation } from "./test-helpers.js";
+
+const STALLED_TURN_NOTICE_TEXT =
+  "⚠️ This turn was interrupted because it stopped making progress. Please try again.";
 
 const outbound = vi.hoisted(() => vi.fn());
 
@@ -31,19 +33,35 @@ vi.mock("../../agents/runtime-plan/build.js", () => ({
 }));
 // mock-isolation: capture outbound payloads without loading delivery queues or contacting channels.
 vi.mock("../../infra/outbound/deliver.js", () => ({
-  deliverOutboundPayloadsInternal: (...args: unknown[]) => outbound(...args),
+  deliverOutboundPayloadsInternal: outbound,
 }));
 
 const speech = "The queued assistant answer should include automatic speech.";
 const audio = Buffer.from("deterministic synthetic speech fixture");
 const providerId = "queued-tts-fixture";
 let state: OpenClawTestState;
-const synthesize = vi.fn<SpeechProviderPlugin["synthesize"]>(async () => ({
+const syntheticSpeech = () => ({
   audioBuffer: audio,
   fileExtension: ".ogg",
   outputFormat: "ogg",
   voiceCompatible: true,
-}));
+});
+const synthesize = vi.fn<SpeechProviderPlugin["synthesize"]>(async () => syntheticSpeech());
+
+function voiceChannel(id: string) {
+  return {
+    pluginId: id,
+    source: "test",
+    plugin: createChannelTestPluginBase({
+      id,
+      capabilities: {
+        chatTypes: ["direct"],
+        media: true,
+        tts: { voice: { synthesisTarget: "voice-note" } },
+      },
+    }),
+  };
+}
 
 beforeEach(async () => {
   state = await createOpenClawTestState({ prefix: "openclaw-queued-tts-", layout: "home" });
@@ -56,32 +74,8 @@ beforeEach(async () => {
   );
   synthesize.mockClear();
   outbound.mockReset().mockResolvedValue([{ channel: "discord", messageId: "synthetic-delivery" }]);
-  const registry = createTestRegistry([
-    {
-      pluginId: "discord",
-      source: "test",
-      plugin: createChannelTestPluginBase({
-        id: "discord",
-        capabilities: {
-          chatTypes: ["direct"],
-          media: true,
-          tts: { voice: { synthesisTarget: "voice-note" } },
-        },
-      }),
-    },
-  ]);
-  registry.channels.push({
-    pluginId: "matrix",
-    source: "test",
-    plugin: createChannelTestPluginBase({
-      id: "matrix",
-      capabilities: {
-        chatTypes: ["direct"],
-        media: true,
-        tts: { voice: { synthesisTarget: "voice-note" } },
-      },
-    }),
-  });
+  const registry = createTestRegistry([voiceChannel("discord")]);
+  registry.channels.push(voiceChannel("matrix"));
   registry.speechProviders.push({
     pluginId: providerId,
     source: "test",
@@ -298,12 +292,7 @@ it("does not route audio after the queued operation is aborted during synthesis"
   const { replyOperation } = createMockReplyOperation({ abortSignal: controller.signal });
   synthesize.mockImplementationOnce(async () => {
     controller.abort(new Error("synthetic queued cancellation"));
-    return {
-      audioBuffer: audio,
-      fileExtension: ".ogg",
-      outputFormat: "ogg",
-      voiceCompatible: true,
-    };
+    return syntheticSpeech();
   });
   await expect(send(createTurn({ operation: replyOperation }))).rejects.toThrow(
     "synthetic queued cancellation",

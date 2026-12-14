@@ -1,5 +1,5 @@
 import { EventEmitter } from "node:events";
-import { createServer, type Server, type Socket } from "node:net";
+import { createServer, type Socket } from "node:net";
 import { authenticate } from "mailauth";
 import { createDeferred } from "openclaw/plugin-sdk/extension-shared";
 import type { OpenClawPluginServiceContextV2 } from "openclaw/plugin-sdk/plugin-entry";
@@ -21,7 +21,7 @@ vi.mock("mailauth", async (importOriginal) => {
   return { ...actual, authenticate: vi.fn(actual.authenticate) };
 });
 
-type MailFixture = { uid: number; raw: string; reportedSize?: number };
+type MailFixture = { uid: number; raw: string; reportedSize?: number; internalDate?: Date };
 
 export class ScriptedImapServer {
   readonly sockets = new Set<Socket>();
@@ -36,18 +36,12 @@ export class ScriptedImapServer {
   sequenceUidOverride: number | undefined;
   fetchGate: Promise<void> | undefined;
   fetchedBodies = 0;
-  private readonly server: Server;
+  private readonly server = createServer((socket) => this.accept(socket));
   private readonly commandEvents = new EventEmitter();
 
-  constructor(private readonly supportsIdle = true) {
-    this.server = createServer((socket) => {
-      this.accept(socket);
-    });
-  }
+  constructor(private readonly supportsIdle = true) {}
 
-  async listen(): Promise<number> {
-    return await listenOnLoopback(this.server);
-  }
+  listen = () => listenOnLoopback(this.server);
 
   async waitForCommand(match: (command: string) => boolean): Promise<string> {
     const command = this.commands.find(match);
@@ -147,8 +141,6 @@ export class ScriptedImapServer {
             const bounds = range.split(":").map((bound) => (bound === "*" ? last : Number(bound)));
             return [Math.min(...bounds), Math.max(...bounds)] as const;
           });
-          // Snapshot the response at command time: a held response must not absorb
-          // messages appended while the fetch is in flight.
           const matches = this.messages
             .map((mail, index) => ({ ...mail, sequence: index + 1 }))
             .filter((entry) => {
@@ -161,7 +153,7 @@ export class ScriptedImapServer {
               if (wantsBody && mail.uid > 1) {
                 this.fetchedBodies++;
               }
-              const date = new Date()
+              const date = (mail.internalDate ?? new Date())
                 .toUTCString()
                 .slice(5)
                 .replace(/ /u, "-")
@@ -225,13 +217,10 @@ export async function startWatcher(
   server.rejectAuthentication = options.rejectAuthentication ?? false;
   server.omitUidNext = options.omitUidNext ?? false;
   activeServers.push(server);
-  server.messages.push(
-    ...(options.messages ?? [
-      { uid: 1, raw: "From: trusted@example.com\r\nSubject: Existing\r\n\r\nExisting email" },
-    ]),
-  );
+  server.messages.push(...(options.messages ?? existingMail([1])));
   options.configureServer?.(server);
   const port = await server.listen();
+  const { allowedSenders = ["trusted@example.com"], ...accountOverrides } = options.account ?? {};
   const account = resolveImapConfig({
     accounts: {
       inbox: {
@@ -241,14 +230,14 @@ export async function startWatcher(
         user: "reader@example.com",
         password: "fixture-password",
         agentId: "mail_reader",
-        allowedSenders: ["trusted@example.com"],
+        allowedSenders,
       },
     },
   }).accounts.inbox;
   if (!account) {
     throw new Error("fixture account was not configured");
   }
-  Object.assign(account, options.account);
+  Object.assign(account, accountOverrides);
   const {
     runtime,
     state,
@@ -293,14 +282,11 @@ export async function startWatcher(
     runtime,
     state,
     context,
-    // Exercise real reconnects without waiting through production backoff intervals.
     reconnectBaseMs: 5,
   });
   activeWatchers.push(watcher);
   watcher.start();
   void options.clock?.wake();
-  // start() is fire-and-forget; observe the committed baseline before driving mail.
-  // Authentication-failure tests intentionally never reach cursor registration.
   if (!options.rejectAuthentication && options.waitForStartup !== false) {
     await Promise.race([
       startup,
@@ -315,7 +301,7 @@ export async function startWatcher(
     state,
     context,
     authenticator,
-    dispatchHookAgentTurn,
+    dispatch: dispatchHookAgentTurn,
     waitForCursor,
     startup,
     connectionFailure,

@@ -2,6 +2,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { isPathInside } from "@openclaw/fs-safe/path";
 import { afterEach, beforeEach, expect, it } from "vitest";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
 import { runCommandBuffered } from "../process/exec.js";
@@ -13,11 +14,13 @@ import {
   closeOpenClawStateDatabaseForTest,
   openOpenClawStateDatabase,
 } from "../state/openclaw-state-db.js";
+import { withTestDir } from "../test-helpers/temp-dir.js";
 import {
   generateStoredDeviceIdentity,
   insertStoredDeviceIdentityIfAbsent,
   readStoredDeviceIdentityReadOnly,
 } from "./device-identity-store.js";
+import { listDirectoryTreeStrict } from "./directory-walk.js";
 import { openNodeSqliteDatabase } from "./node-sqlite.js";
 import { hasNodeErrorCode } from "./path-guards.js";
 import {
@@ -49,6 +52,24 @@ afterEach(async () => {
     await fs.rm(root, { recursive: true, force: true });
   }
 });
+
+async function expectRepositoryExcluded(stateDir: string, repository: string) {
+  const entries = await listDirectoryTreeStrict(stateDir);
+  expect(entries.some(({ relativePath }) => path.basename(relativePath) === "unrelated.txt")).toBe(
+    false,
+  );
+  const repositoryRoot = await fs.realpath(repository);
+  for (const { relativePath, dirent } of entries) {
+    if (!dirent.isSymbolicLink()) {
+      continue;
+    }
+    const target = await fs.realpath(path.join(stateDir, relativePath));
+    expect(
+      isPathInside(repositoryRoot, target) || isPathInside(target, repositoryRoot),
+      relativePath,
+    ).toBe(false);
+  }
+}
 
 async function createDatabase(file: string, sql = ""): Promise<void> {
   await fs.mkdir(path.dirname(file), { recursive: true });
@@ -205,7 +226,6 @@ it.each(["DELETE"])(
     const expectArtifactsUnchanged = async () => {
       const after = await artifacts();
       expect(after.map(({ entries }) => entries)).toEqual(before.map(({ entries }) => entries));
-      // Keep exact bytes without expanding whole databases through iterable equality.
       for (const [index, { bytes }] of after.entries()) {
         expect(bytes.equals(before[index]!.bytes)).toBe(true);
       }
@@ -562,47 +582,52 @@ it.each(["external-store", "cycle"] as const)(
 );
 
 it("copies external directory and file links under an aliased state root without traversing unrelated siblings", async () => {
-  const source = path.join(root, "source");
-  const plugin = path.join(source, "extensions", "demo");
-  const dependency = path.join(root, "dependency");
-  const fileLinks = process.platform !== "win32";
-  const file = fileLinks
-    ? path.join(root, "assets", "config.txt")
-    : path.join(dependency, "config.txt");
-  const physical = path.join(root, "physical-state");
-  const alias = path.join(root, "state-alias");
-  await fs.mkdir(physical);
-  await link(physical, alias);
-  await writeText(plugin, "package.json", '{"name":"demo"}');
-  await writeText(dependency, "package.json", '{"name":"dependency"}');
-  await writeText(path.dirname(file), path.basename(file), "source");
-  if (fileLinks) {
-    await link(path.join(root, "missing-unrelated-target"), path.join(root, "assets", "unrelated"));
-    await link(file, path.join(dependency, "config.txt"));
-  }
-  await link(dependency, path.join(plugin, "node_modules", "dependency"));
-  const params = {
-    config: pluginConfig([plugin]),
-    stateDir: source,
-    targetStateDir: path.join(alias, "candidate"),
-    candidateRoot: root,
-  } satisfies Parameters<typeof prepareUpdateCandidatePlugins>[0];
-  const paths = await copyUpdateCandidatePlugins(
-    await prepareUpdateCandidatePlugins(params),
-    params,
-  );
-  const copied = path.join(paths[plugin]!, "node_modules", "dependency", "config.txt");
-  expect((await fs.realpath(copied)).startsWith(physical + path.sep)).toBe(true);
-  expect(await fs.readFile(copied, "utf8")).toBe("source");
-  await fs.writeFile(copied, "private");
-  expect(await fs.readFile(file, "utf8")).toBe("source");
-  expect(await fs.realpath(path.join(plugin, "node_modules", "dependency"))).toBe(dependency);
-  if (fileLinks) {
-    expect(await fs.readlink(path.join(dependency, "config.txt"))).toBe(file);
-  }
-  const rehearsal = await rehearse(pluginConfig([plugin]));
-  expect(await readText(privateEntry(rehearsal), "node_modules/dependency/config.txt")).toBe(
-    "source",
+  await withTestDir(
+    { prefix: "candidate-assets-", parentDir: process.platform === "win32" ? undefined : "/tmp" },
+    async (assets) => {
+      const source = path.join(root, "source");
+      const plugin = path.join(source, "extensions", "demo");
+      const dependency = path.join(root, "dependency");
+      const fileLinks = process.platform !== "win32";
+      const file = fileLinks
+        ? path.join(assets, "config.txt")
+        : path.join(dependency, "config.txt");
+      const physical = path.join(root, "physical-state");
+      const alias = path.join(root, "state-alias");
+      await fs.mkdir(physical);
+      await link(physical, alias);
+      await writeText(plugin, "package.json", '{"name":"demo"}');
+      await writeText(dependency, "package.json", '{"name":"dependency"}');
+      await writeText(path.dirname(file), path.basename(file), "source");
+      if (fileLinks) {
+        await link(path.join(root, "missing-unrelated-target"), path.join(assets, "unrelated"));
+        await link(file, path.join(dependency, "config.txt"));
+      }
+      await link(dependency, path.join(plugin, "node_modules", "dependency"));
+      const params = {
+        config: pluginConfig([plugin]),
+        stateDir: source,
+        targetStateDir: path.join(alias, "candidate"),
+        candidateRoot: root,
+      } satisfies Parameters<typeof prepareUpdateCandidatePlugins>[0];
+      const paths = await copyUpdateCandidatePlugins(
+        await prepareUpdateCandidatePlugins(params),
+        params,
+      );
+      const copied = path.join(paths[plugin]!, "node_modules", "dependency", "config.txt");
+      expect((await fs.realpath(copied)).startsWith(physical + path.sep)).toBe(true);
+      expect(await fs.readFile(copied, "utf8")).toBe("source");
+      await fs.writeFile(copied, "private");
+      expect(await fs.readFile(file, "utf8")).toBe("source");
+      expect(await fs.realpath(path.join(plugin, "node_modules", "dependency"))).toBe(dependency);
+      if (fileLinks) {
+        expect(await fs.readlink(path.join(dependency, "config.txt"))).toBe(file);
+      }
+      const rehearsal = await rehearse(pluginConfig([plugin]));
+      expect(await readText(privateEntry(rehearsal), "node_modules/dependency/config.txt")).toBe(
+        "source",
+      );
+    },
   );
 });
 
@@ -697,11 +722,7 @@ it.each([
     expect(result).toMatchObject({ value: expected, host: "candidate" });
     const copiedDependency = await fs.realpath(fileURLToPath(result.dependency));
     expect(copiedDependency.startsWith(rehearsal.stateDir + path.sep)).toBe(true);
-    expect(
-      (await fs.readdir(rehearsal.stateDir, { recursive: true })).some(
-        (entry) => path.basename(entry) === "unrelated.txt",
-      ),
-    ).toBe(false);
+    await expectRepositoryExcluded(rehearsal.stateDir, repo);
   },
 );
 
@@ -720,11 +741,7 @@ it("keeps an optional-only linked node_modules copy bounded to its module owner"
   const rehearsal = await rehearse(pluginConfig([plugin]));
   const copied = privateEntry(rehearsal);
   expect(await readEntry(copied)).toBe("optional plugin ready");
-  expect(
-    (await fs.readdir(rehearsal.stateDir, { recursive: true })).some(
-      (entry) => path.basename(entry) === "unrelated.txt",
-    ),
-  ).toBe(false);
+  await expectRepositoryExcluded(rehearsal.stateDir, repo);
   const marker = path.join(copied, "node_modules", "marker.txt");
   expect((await fs.realpath(marker)).startsWith(rehearsal.stateDir + path.sep)).toBe(true);
   await fs.writeFile(marker, "private");

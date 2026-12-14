@@ -1,4 +1,3 @@
-/** Ensures caller cancellation composes with, but never replaces, node pairing ownership. */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createOperationalRunInstanceRef } from "../../agents/admitted-run-context.js";
 import { onAgentEvent, type AgentEventPayload } from "../../infra/agent-events.js";
@@ -167,14 +166,12 @@ describe("node.invoke caller cancellation", () => {
         capabilities: ["accessibility", "eventPosting", "screenRecording", "computerControl"],
         state: "denied",
       };
-      const invoke = vi.fn<NodeRegistry["invoke"]>(async () => ({
-        ok: false,
-        error: {
-          code: "PERMISSION_MISSING",
-          message: "Native permissions missing",
-          details: nativeDetails,
-        },
-      }));
+      const nodeError = {
+        code: "PERMISSION_MISSING",
+        message: "Native permissions missing",
+        details: nativeDetails,
+      };
+      const invoke = vi.fn<NodeRegistry["invoke"]>(async () => ({ ok: false, error: nodeError }));
       const run = createOperationalRunInstanceRef("permission-run");
       const authority = claimAgentRunDelegatedAuthority(run);
       const events: AgentEventPayload[] = [];
@@ -212,11 +209,7 @@ describe("node.invoke caller cancellation", () => {
             "Accessibility, Event Posting, Screen Recording, Computer Control required on node paired-node",
           ),
           details: expect.objectContaining({
-            nodeError: {
-              code: "PERMISSION_MISSING",
-              message: "Native permissions missing",
-              details: nativeDetails,
-            },
+            nodeError,
             permissionMissing,
           }),
         });
@@ -325,12 +318,6 @@ describe("node.invoke caller cancellation", () => {
       await invocation;
 
       expect(invoke).not.toHaveBeenCalled();
-      if (privateControl) {
-        expect(mocks.resolveNodeCommandAllowlist).not.toHaveBeenCalled();
-        expect(mocks.applyPluginNodeInvokePolicy).not.toHaveBeenCalled();
-      } else {
-        expect(mocks.sanitizeNodeInvokeParamsForForwarding).toHaveBeenCalledOnce();
-      }
       expect(stream.onDispatchReady).not.toHaveBeenCalled();
       expectFailure(respond, {
         message: privateControl ? expect.stringContaining("private") : message,

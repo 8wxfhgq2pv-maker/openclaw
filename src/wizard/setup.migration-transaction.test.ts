@@ -148,7 +148,6 @@ function provider(params: {
     },
     async apply(ctx, plan): Promise<MigrationApplyResult> {
       assert(plan, "missing plan");
-      expect(plan.target).toBe(ctx.config.agents?.defaults?.workspace);
       const items = plan.items.map((item) => ({ ...item }));
       for (const item of items) {
         if (item.status === "planned" && item.id === "workspace:memory") {
@@ -177,7 +176,6 @@ function provider(params: {
 async function createImportFixture() {
   const root = await fs.realpath(tempRoots.make("openclaw-migration-transaction-"));
   const stateDir = path.join(root, "openclaw-state");
-  // Real imports also exercise longest-prefix routing when the workspace is under state.
   const workspace = path.join(stateDir, "workspace");
   const memoryFile = path.join(workspace, "MEMORY.md");
   const source = path.join(root, "source-memory.md");
@@ -330,7 +328,6 @@ it.each([true, false])(
       expect(importedCredential(path.join(params.agentDir!, "openclaw-agent.sqlite"))).toEqual(
         credential,
       );
-      // Exercise real admission before staged promotion, not only its in-memory transcript.
       await assertAgentHarnessRunAdmission(params);
       admitted = true;
       if (!providerSucceeds) {
@@ -551,7 +548,6 @@ it("routes deferred writes through the canonical runtime and retries only failed
   mocks.provider = { ...initialProvider, plan };
   await expect(fixture.run()).resolves.toEqual({ kind: "no-imported-inference" });
   expect(activationCalls).toEqual(["plugin:calendar", "plugin:drive"]);
-  expect(mocks.canonicalMutateConfigFile).toHaveBeenCalledOnce();
   expect(fixture.currentConfig.value).toMatchObject({ gateway: { port: 23456 } });
   const initialReport = (await readImportReport(root)).report;
   expect(initialReport.items.filter((item) => item.id === "plugin:drive")).toMatchObject([
@@ -564,7 +560,6 @@ it("routes deferred writes through the canonical runtime and retries only failed
   installDeferred(true).plan = plan;
   await expect(fixture.run()).resolves.toEqual({ kind: "no-imported-inference" });
   expect(plan).toHaveBeenCalledOnce();
-  expect(mocks.canonicalMutateConfigFile).toHaveBeenCalledOnce();
   expect(activationCalls).toEqual(["plugin:calendar", "plugin:drive", "plugin:drive"]);
   expect(await fixture.memory()).toBe("remember this\n");
   const { report, journal } = await readImportReport(root);

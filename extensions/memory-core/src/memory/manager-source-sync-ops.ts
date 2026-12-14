@@ -1,9 +1,9 @@
-// Memory Core plugin module owns memory and session source indexing.
 import { createSubsystemLogger } from "openclaw/plugin-sdk/memory-core-host-engine-foundation";
 import {
-  buildSessionEntries,
-  type SessionFileEntry,
   sessionPathForSessionIdentity,
+  streamSessionEntries,
+  streamSessionEntry,
+  type SessionEntrySummary,
   type SessionTranscriptCorpusEntry,
 } from "openclaw/plugin-sdk/memory-core-host-engine-sessions";
 import {
@@ -43,8 +43,6 @@ function createSourceSyncYield(total: number): () => Promise<void> {
       completed < total &&
       performance.now() - workStartedAt >= SOURCE_SYNC_YIELD_INTERVAL_MS
     ) {
-      // Every worker joins the same pause so another worker cannot keep
-      // admitting synchronous work while the event loop is waiting to run.
       pendingYield = new Promise<void>((resolve) => {
         setImmediate(() => {
           workStartedAt = performance.now();
@@ -63,10 +61,8 @@ export abstract class MemoryManagerSourceSyncOps extends MemoryManagerSessionSyn
   protected async deleteIndexedFile(
     pathname: string,
     source: MemorySource,
-    expectedHash?: string,
+    expectedHash?: string | null,
   ): Promise<void> {
-    // Recall and forget also write this database under the workspace lock.
-    // Keep their synchronous writes outside the Worker's native transaction.
     await withMemoryWorkspaceLock(this.workspaceDir, async () => {
       const database = this.database;
       const assertCurrent = () => {
@@ -81,11 +77,12 @@ export abstract class MemoryManagerSourceSyncOps extends MemoryManagerSessionSyn
         }
       };
       const capturedHash =
-        expectedHash ??
-        (await database.read(
-          { type: "source.hash", input: { path: pathname, source } },
-          assertCurrent,
-        ));
+        expectedHash === undefined
+          ? await database.read(
+              { type: "source.hash", input: { path: pathname, source } },
+              assertCurrent,
+            )
+          : (expectedHash ?? undefined);
       assertCurrent();
       await database.deleteSource(
         { path: pathname, source, expectedHash: capturedHash },
@@ -119,7 +116,6 @@ export abstract class MemoryManagerSourceSyncOps extends MemoryManagerSessionSyn
     progress?: MemorySyncProgressState;
     deferIndex?: boolean;
   }): Promise<MemorySourceSyncPlan | undefined> {
-    // Consume this pass's dirtiness before awaits so later edits remain queued.
     this.clearMemoryRetryState();
 
     const fileEntries = await resolveMemorySourceFileEntries({
@@ -295,7 +291,6 @@ export abstract class MemoryManagerSourceSyncOps extends MemoryManagerSessionSyn
           ];
         })
         .filter((pathname) => !activeCorpusPaths.has(pathname));
-      // Resolve membership after indexing, in one snapshot regardless of target count.
       const existingSessionHashes = new Map(
         (
           await this.database.readSourceState({
@@ -317,17 +312,19 @@ export abstract class MemoryManagerSourceSyncOps extends MemoryManagerSessionSyn
     };
     const resolveSessionIndexEntry = async (
       absPath: string,
-      entry: SessionFileEntry | null,
+      entry: SessionEntrySummary | null,
     ): Promise<MemoryIndexEntry | null> => {
       if (!entry) {
         this.advanceSyncProgress(params.progress);
         return null;
       }
       if (!isMemorySessionIndexable(entry)) {
-        // Archived runs may reveal their internal origin only while parsing.
-        // Fresh rebuilds have no earlier artifacts; published indexes may have orphan chunks.
         if (!this.database.isShadow || sourceRows.has(entry.path)) {
-          await this.deleteIndexedFile(entry.path, "sessions", sourceRows.get(entry.path)?.hash);
+          await this.deleteIndexedFile(
+            entry.path,
+            "sessions",
+            sourceRows.get(entry.path)?.hash ?? null,
+          );
         }
         this.advanceSyncProgress(params.progress);
         return null;
@@ -350,7 +347,6 @@ export abstract class MemoryManagerSourceSyncOps extends MemoryManagerSessionSyn
         existing !== undefined &&
         existingContentHash === entry.hash
       ) {
-        // Converge restored source fingerprints without replacing unchanged chunks.
         if (
           (existing.hash !== hash ||
             existing.mtime !== entry.mtimeMs ||
@@ -373,8 +369,14 @@ export abstract class MemoryManagerSourceSyncOps extends MemoryManagerSessionSyn
         this.advanceSyncProgress(params.progress);
         return null;
       }
-      // Keep the prepared entry's non-enumerable reset boundary.
-      return Object.assign(entry, { hash, sessionId: corpusEntryForPath(absPath).sessionId });
+      const corpusEntry = corpusEntryForPath(absPath);
+      const options = this.buildSessionEntryOptions(corpusEntry);
+      return Object.assign(entry, {
+        hash,
+        sessionId: corpusEntry.sessionId,
+        streamSessionExport: (stream: Parameters<typeof streamSessionEntry>[2]) =>
+          streamSessionEntry(absPath, options, stream),
+      });
     };
     const syncFiles = async (batch: string[]) => {
       const selected = batch.filter((file) => {
@@ -384,7 +386,7 @@ export abstract class MemoryManagerSourceSyncOps extends MemoryManagerSessionSyn
         this.advanceSyncProgress(params.progress);
         return false;
       });
-      const entries = await buildSessionEntries(
+      const entries = await streamSessionEntries(
         selected.map((absPath) => ({
           absPath,
           options: this.buildSessionEntryOptions(corpusEntryForPath(absPath)),
@@ -435,8 +437,6 @@ export abstract class MemoryManagerSourceSyncOps extends MemoryManagerSessionSyn
         return false;
       };
 
-      // Session entries carry flattened transcript content; flush bounded groups
-      // so source-wide batching cannot retain the whole dirty transcript corpus.
       const groupSize = this.syncIsBackground ? 8 : SOURCE_WIDE_SESSION_INDEX_FLUSH_FILES;
       for (let start = 0; start < files.length; start += groupSize) {
         if (this.shouldYieldSessionIndexing()) {

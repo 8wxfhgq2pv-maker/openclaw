@@ -3,7 +3,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { expect, vi } from "vitest";
-import { createDeferred } from "../../test/helpers/promise.js";
+import { awaitGateBeforeSettlement, createDeferred } from "../../test/helpers/promise.js";
 import {
   createOperationalRunInstanceRef,
   getAdmittedRunDelegatedAuthority,
@@ -50,15 +50,8 @@ export async function readEffectFile(file: string): Promise<Buffer | undefined> 
   }
 }
 
-export async function reach<T>(boundary: Promise<T>, request: Promise<Response>): Promise<T> {
-  const first = await Promise.race([
-    boundary.then((value) => ({ boundary: value })),
-    request.then((response) => ({ response })),
-  ]);
-  if ("response" in first) {
-    throw new Error("RPC ended before proof boundary");
-  }
-  return first.boundary;
+export function reach<T>(boundary: Promise<T>, request: Promise<Response>) {
+  return awaitGateBeforeSettlement(boundary, request, "RPC ended before proof boundary");
 }
 
 export function installAuthorityProofKernel() {
@@ -85,6 +78,30 @@ export function installAuthorityProofKernel() {
     },
   });
   return { kernel: () => kernel, harness: () => harness };
+}
+
+export async function configureProofModelProvider() {
+  const [{ refreshPreparedModelRuntimeSnapshots }, config] = await Promise.all([
+    import("../agents/prepared-model-runtime.js"),
+    import("../config/io.js"),
+  ]);
+  await resetPreparedModelCatalogStateForTest();
+  const anthropic: ModelProviderConfig = {
+    baseUrl: "https://anthropic.example.test/v1",
+    models: [
+      modelDefinition("claude-opus-4-6", {
+        name: "Proof model fixture",
+        input: ["text", "image"],
+        reasoning: false,
+        contextWindow: 128_000,
+      }),
+    ],
+  };
+  await config.writeConfigFile({ models: { providers: { anthropic } } });
+  config.clearRuntimeConfigSnapshot();
+  await refreshPreparedModelRuntimeSnapshots(config.getRuntimeConfig(), {
+    gatewayLifecycle: true,
+  });
 }
 
 export function installAuthorityProofGateway() {
@@ -158,32 +175,10 @@ export function installAgentAuthorityProofFixture() {
 
   return async (options?: { imageCapable?: true }) => {
     const context = getContext();
-    // Pin the roster/model instead of relying on implicit-main migration or catalog defaults.
     testState.agentsConfig = { entries: { main: {} } };
     testState.agentConfig = { model: { primary: "anthropic/claude-opus-4-6" } };
     if (options?.imageCapable) {
-      // Keep catalog preparation and media writing real; only inference is mocked.
-      const [{ refreshPreparedModelRuntimeSnapshots }, config] = await Promise.all([
-        import("../agents/prepared-model-runtime.js"),
-        import("../config/io.js"),
-      ]);
-      await resetPreparedModelCatalogStateForTest();
-      const anthropic: ModelProviderConfig = {
-        baseUrl: "https://anthropic.example.test/v1",
-        models: [
-          modelDefinition("claude-opus-4-6", {
-            name: "Proof image fixture",
-            input: ["text", "image"],
-            reasoning: false,
-            contextWindow: 128_000,
-          }),
-        ],
-      };
-      await config.writeConfigFile({ models: { providers: { anthropic } } });
-      config.clearRuntimeConfigSnapshot();
-      await refreshPreparedModelRuntimeSnapshots(config.getRuntimeConfig(), {
-        gatewayLifecycle: true,
-      });
+      await configureProofModelProvider();
     }
     await prepareGatewayReplyRuntimeForTest();
     if (options?.imageCapable) {
@@ -256,7 +251,6 @@ export function installAgentAuthorityProofFixture() {
       },
       stop: () =>
         dispatchGatewayMethodInProcessRaw("chat.abort", { sessionKey, runId }, dispatchOptions),
-      // Use the real RPC handler/commit guard. Null source proves ordinary-call compatibility.
       dispatch: (request: Record<string, unknown>, source: Caller | null = owner) => {
         const pending = dispatchGatewayMethodInProcessRaw(
           "agent",

@@ -5,6 +5,9 @@ import { getMemoryEmbeddingCommandSecretTargetIds } from "../cli/command-secret-
 import { runWithLocalStateOwner } from "../cli/local-state-owner.js";
 import { createConfigIO } from "../config/io.js";
 import { resolveConfiguredAgentDatabaseTargets } from "../config/sessions/targets.js";
+import { getScopedDatabaseEngineSelection } from "../infra/database-engine/context.js";
+import { runDatabasePortTask } from "../infra/database-engine/port-command.worker.js";
+import type { PostgresPlannerStatistics } from "../infra/database-engine/postgres-planner-statistics.js";
 import { readMemorySearchManagerStatus } from "../memory-host-sdk/host/types.js";
 import { getActiveMemorySearchManagerCore } from "../plugins/memory-runtime.js";
 import { normalizeAgentId } from "../routing/session-key.js";
@@ -12,14 +15,17 @@ import { discoverConfigSecretTargetsByIds } from "../secrets/target-registry.js"
 import { listDefaultAgentDatabasePaths } from "../state/agent-database-path-discovery.js";
 import { inspectOpenClawRegisteredAgentDatabases } from "../state/openclaw-agent-db-registry-listing.js";
 import { resolveOpenClawAgentSqlitePath } from "../state/openclaw-agent-db.paths.js";
+import { runTasksWithConcurrency } from "../utils/run-with-concurrency.js";
+import { resolveMemoryRebuildConcurrency } from "./doctor-database-port-memory-concurrency.js";
 
 type MemoryRebuildTarget = { agentId: string; path: string };
 type MemoryRebuildResult = MemoryRebuildTarget & {
-  status: "rebuilt" | "failed";
+  status: "rebuilt" | "disabled" | "failed";
   elapsedMs?: number;
   files?: number;
   chunks?: number;
   warning?: string;
+  plannerStatistics?: PostgresPlannerStatistics;
 };
 
 function failed(target: MemoryRebuildTarget, reason: string): MemoryRebuildResult {
@@ -30,7 +36,6 @@ function failed(target: MemoryRebuildTarget, reason: string): MemoryRebuildResul
   };
 }
 
-/** Consume the published config under fresh offline custody, never the port's old selection. */
 export async function rebuildPortedAgentMemory(params: {
   stateDir: string;
   stores: readonly string[];
@@ -38,7 +43,6 @@ export async function rebuildPortedAgentMemory(params: {
   const ported = new Set(params.stores.map((file) => path.resolve(file)));
   let targets: MemoryRebuildTarget[] = [];
   try {
-    // Keep recovery guidance available even if acquiring the new owner fails.
     targets = (await listDefaultAgentDatabasePaths(params.stateDir)).filter((target) =>
       ported.has(target.path),
     );
@@ -49,7 +53,6 @@ export async function rebuildPortedAgentMemory(params: {
       databaseEngine: "configured",
       onForeignOwner: "refuse",
       runLocal: async ({ env, assertCurrent }) => {
-        // Port publication intentionally leaves the running command's config snapshot unchanged.
         const config = await createConfigIO({
           env,
           configPath: env.OPENCLAW_CONFIG_PATH,
@@ -75,8 +78,7 @@ export async function rebuildPortedAgentMemory(params: {
         const agents = listAgentEntriesWithSource(config);
         const targetIds = getMemoryEmbeddingCommandSecretTargetIds(config);
         const secretTargets = discoverConfigSecretTargetsByIds(config, targetIds);
-        const results: MemoryRebuildResult[] = [];
-        for (const target of targets) {
+        const rebuild = async (target: MemoryRebuildTarget): Promise<MemoryRebuildResult> => {
           if (
             !configured.has(target.agentId) ||
             path.resolve(target.path) !==
@@ -85,20 +87,16 @@ export async function rebuildPortedAgentMemory(params: {
                 env,
               })
           ) {
-            results.push(
-              failed(
-                target,
-                "Retained store needs its original agent configuration before rebuilding.",
-              ),
+            return failed(
+              target,
+              "Retained store needs its original agent configuration before rebuilding.",
             );
-            continue;
           }
           const started = performance.now();
           try {
             const source = agents.find(
               ({ entry }) => normalizeAgentId(entry.id) === target.agentId,
             )?.source;
-            // A broken peer's credentials must not prevent this agent from rebuilding.
             const allowedPaths = new Set(
               secretTargets
                 .filter(({ pathSegments: [root, kind, key] }) =>
@@ -118,15 +116,16 @@ export async function rebuildPortedAgentMemory(params: {
               mode: "enforce_resolved",
             });
             assertCurrent();
-            const { manager } = await getActiveMemorySearchManagerCore({
+            const { manager, error } = await getActiveMemorySearchManagerCore({
               cfg: resolvedConfig,
               agentId: target.agentId,
               purpose: "cli",
               inspectSources: true,
             });
             if (!manager) {
-              results.push(failed(target, "The selected memory plugin is unavailable."));
-              continue;
+              return error?.trim()
+                ? failed(target, "The selected memory plugin is unavailable.")
+                : { ...target, status: "disabled" };
             }
             let outcome: MemoryRebuildResult;
             try {
@@ -134,7 +133,7 @@ export async function rebuildPortedAgentMemory(params: {
                 outcome = failed(target, "The selected memory plugin does not support indexing.");
               } else {
                 assertCurrent();
-                await manager.sync({ reason: "cli" });
+                await manager.sync({ reason: "cli", force: true });
                 const status = await readMemorySearchManagerStatus(manager);
                 outcome =
                   status.lastSyncError || status.dirty
@@ -150,15 +149,34 @@ export async function rebuildPortedAgentMemory(params: {
             } finally {
               await manager.close?.();
             }
-            results.push(outcome);
+            if (getScopedDatabaseEngineSelection()?.effectiveEngines.agent === "postgres") {
+              try {
+                outcome.plannerStatistics = await runDatabasePortTask(
+                  { operation: "analyze", sourcePath: target.path, config },
+                  { assertCurrent },
+                );
+              } catch {
+                outcome.plannerStatistics = {
+                  status: "warning",
+                  warning:
+                    "Post-port memory planner statistics could not be refreshed; autovacuum can refresh them later.",
+                };
+              }
+            }
+            return outcome;
           } catch {
-            // Provider errors can contain credentials or source text; return only recovery guidance.
-            results.push(
-              failed(target, "Memory rebuild failed after the database port completed."),
-            );
+            return failed(target, "Memory rebuild failed after the database port completed.");
           }
-        }
-        return results;
+        };
+        const { results } = await runTasksWithConcurrency({
+          tasks: targets.map((target) => () => rebuild(target)),
+          limit: resolveMemoryRebuildConcurrency(),
+        });
+        return targets.map(
+          (target, index) =>
+            results[index] ??
+            failed(target, "Memory rebuild failed after the database port completed."),
+        );
       },
     });
   } catch {

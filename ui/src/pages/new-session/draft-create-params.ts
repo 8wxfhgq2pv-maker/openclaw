@@ -5,6 +5,14 @@ import { normalizeAgentId } from "../../lib/sessions/session-key.ts";
 import type { DraftSessionCreateSelection } from "./create-params.ts";
 import type { DraftPlaceState } from "./draft-place-state.ts";
 
+export function selectedDraftProjectId(
+  place: Pick<DraftPlaceState, "hostedEnvironment" | "browser">,
+): string | undefined {
+  return place.hostedEnvironment
+    ? undefined
+    : (place.browser.remoteProject?.projectId ?? place.browser.projectId) || undefined;
+}
+
 export function buildSelectedSessionCreateParams(
   place: DraftPlaceState,
   params: DraftSessionCreateSelection,
@@ -18,9 +26,8 @@ export function buildSelectedSessionCreateParams(
     contextWindow: place.modelControl.contextWindow,
     thinkingLevel: place.modelControl.thinkingLevel,
     fastMode: place.modelControl.fastMode,
-    projectId: place.hostedEnvironment
-      ? undefined
-      : (place.browser.remoteProject?.projectId ?? place.browser.projectId),
+    cyberAccessProgram: place.modelControl.accessProgramForSubmission(),
+    projectId: selectedDraftProjectId(place),
     projectGitUrl: place.hostedEnvironment ? undefined : place.browser.remoteProject?.cloneUrl,
     repository: place.remoteRepository,
     deviceFolder: place.deviceFolder,
@@ -92,6 +99,9 @@ export function buildSelectedSessionCreateParams(
     ...(!catalogId && contextWindow ? { contextWindow } : {}),
     ...(!catalogId && thinkingLevel ? { thinkingLevel } : {}),
     ...(!catalogId && draft.fastMode !== undefined ? { fastMode: draft.fastMode } : {}),
+    ...(!catalogId && draft.cyberAccessProgram !== undefined
+      ? { cyberAccessProgram: draft.cyberAccessProgram }
+      : {}),
     ...(draft.toolOverrides ? { toolOverrides: draft.toolOverrides } : {}),
     ...(draft.permissionMode ? { permissionMode: draft.permissionMode } : {}),
     ...(projectId ? { projectId } : {}),
@@ -103,7 +113,6 @@ export function buildSelectedSessionCreateParams(
     ...(draft.worktree && !deviceFolder && !repository && !emptyWorkspace
       ? {
           worktree: true,
-          // Passing the base explicitly also skips the create-time origin fetch.
           ...(baseRef ? { worktreeBaseRef: baseRef } : {}),
           ...(worktreeName ? { worktreeName } : {}),
         }

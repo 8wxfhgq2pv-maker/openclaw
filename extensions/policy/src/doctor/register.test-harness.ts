@@ -1,4 +1,3 @@
-// Policy tests cover register plugin behavior.
 import { promises as fs } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -53,6 +52,10 @@ export function cfgWithPolicyOverrides(
   overrides: Partial<RawLegacyDoctorConfig> = {},
 ): PolicyConfigFixture {
   return { ...cfgWithPolicy(), ...overrides };
+}
+
+export function cfgWithWorkspaceRepairs(overrides: Partial<RawLegacyDoctorConfig>) {
+  return { ...cfgWithPolicy({ workspaceRepairs: true }), ...overrides };
 }
 
 export function cfgWithPolicySandbox(
@@ -192,8 +195,8 @@ export function createDocsMcpPolicyConfig() {
     mcp: {
       servers: {
         DocsServer: {
-          command: "npx",
-          args: ["-y", "@modelcontextprotocol/server-fetch"],
+          command: "uvx",
+          args: ["mcp-server-fetch"],
         },
       },
     },
@@ -374,18 +377,6 @@ export async function runGlobalPolicyDoctorFixture(cfg: OpenClawConfig, policy: 
   const checkContext = ctx(await writePolicyFixture(policy), cfg);
   registerPolicyDoctorChecks();
   return runDoctorLintChecks(checkContext);
-}
-
-export async function runDeniedChannelRepair(repairCheckCtx: HealthRepairContext) {
-  const check = registerChecks().find((entry) => entry.id === "policy/channels-denied-provider");
-  if (check?.detect === undefined || check.repair === undefined) {
-    throw new Error("policy channel repair check was not registered");
-  }
-  const findings = await check.detect(repairCheckCtx);
-  const result = await check.repair(repairCheckCtx, findings);
-  const config = result.config ?? repairCheckCtx.cfg;
-  const remainingFindings = await check.detect({ ...repairCheckCtx, cfg: config });
-  return { ...result, config, remainingFindings };
 }
 
 export async function runPolicyRepairCheck(checkId: string, repairCheckCtx: HealthRepairContext) {

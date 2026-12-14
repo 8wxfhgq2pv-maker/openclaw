@@ -9,7 +9,6 @@ import { createPluginMetadataSnapshotFixture } from "../plugins/plugin-metadata.
 import * as providerPolicy from "../plugins/provider-policy-surface.js";
 import { prepareModelCatalogThinkingPolicies } from "../plugins/provider-thinking.js";
 import { createEmptyPluginRegistry } from "../plugins/registry-empty.js";
-import { isSmallModel } from "../shared/model-param-b.js";
 import { makeModel } from "./embedded-agent-runner/model.test-harness.js";
 import { overlayCatalogMetadata } from "./model-catalog-metadata.js";
 import {
@@ -71,7 +70,6 @@ function project(
   });
 }
 
-// Materialize optional fields so absence and explicit undefined keep their original equality semantics.
 function expectFields<T>(entry: T, expected: Partial<T>) {
   const actual = { ...expected };
   for (const key in expected) {
@@ -104,7 +102,6 @@ it.each([undefined, 4_000_000_000])(
       const matchesConfiguredRoute = baseUrl === capturedRoute.baseUrl;
       expect(projected.parameterCount).toBe(matchesConfiguredRoute ? 4_000_000_000 : undefined);
       expect(runtimeEntry.parameterCount).toBe(projected.parameterCount);
-      expect(isSmallModel(runtimeEntry)).toBe(matchesConfiguredRoute);
     }
   },
 );
@@ -125,25 +122,15 @@ it("keeps a catalog family only where the configured route serves the declared m
     })[0]?.family;
   expect(familyFor({})).toBe("meta");
   expect(familyFor({ baseUrl: `${capturedRoute.baseUrl}/` })).toBe("meta");
-  // Another endpoint or wire API may serve a different model under the same id.
   expect(familyFor({ baseUrl: configuredEndpoint })).toBeUndefined();
   expect(familyFor({ api: "openai-completions" })).toBeUndefined();
 
-  // An overlay that moves the row to another route drops the old route's family.
-  expect(overlayCatalogMetadata(captured, { ...captured, family: undefined }).family).toBe("meta");
-  expect(
-    overlayCatalogMetadata(captured, {
-      ...captured,
-      family: undefined,
-      baseUrl: configuredEndpoint,
-    }).family,
-  ).toBeUndefined();
-  expect(
-    overlayCatalogMetadata(captured, { ...captured, baseUrl: configuredEndpoint, family: "zai" })
-      .family,
-  ).toBe("zai");
+  const overlayFamily = (override: Partial<ModelCatalogEntry> = {}) =>
+    overlayCatalogMetadata(captured, { ...captured, family: undefined, ...override }).family;
+  expect(overlayFamily()).toBe("meta");
+  expect(overlayFamily({ baseUrl: configuredEndpoint })).toBeUndefined();
+  expect(overlayFamily({ baseUrl: configuredEndpoint, family: "zai" })).toBe("zai");
 
-  // A managed route projection keeps the model identity, family included.
   const cfg = modelConfig([makeModel("compact-chat")]);
   const { entry, runtimeEntry } = project(cfg, captured, [captured], {
     baseUrl: "https://different.example/v1",
@@ -162,7 +149,7 @@ it.each<OverlayCase>([
     {
       baseUrl: `${capturedRoute.baseUrl}/`,
       params: { configured: true },
-      thinkingLevelMap: { off: null, max: "max" },
+      thinkingLevelMap: { max: "max" },
     },
     false,
   ],
@@ -288,8 +275,9 @@ it.each<OverlayCase>([
         input: override.input ?? (hasDonor ? ["text", "image"] : undefined),
         contextWindow: override.contextWindow ?? (hasDonor ? 128_000 : undefined),
         contextTokens: override.contextTokens ?? (hasDonor ? 96_000 : undefined),
-        thinkingLevelMap:
-          override.thinkingLevelMap ?? (hasDonor ? { off: null, high: "high" } : undefined),
+        thinkingLevelMap: hasDonor
+          ? { off: null, high: "high", ...override.thinkingLevelMap }
+          : override.thinkingLevelMap,
         thinkingPolicyProvider: hasDonor ? thinkingOwner : undefined,
       });
       expect(

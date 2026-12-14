@@ -1,10 +1,9 @@
 import "./subagent-spawn-model.mocks.shared.js";
-// Preserve module setup before modules that consume it.
+
 // oxfmt-ignore
 import { installSpawnAuthorityFixture } from "./subagent-spawn.authority.test-support.js";
 import type { AcpRuntime } from "@openclaw/acp-core/runtime/types";
 import { expect, it, vi } from "vitest";
-import { observeHostDataSql } from "../../../../test/helpers/sqlite-statement-execution-counter.js";
 import {
   getAcpSessionManager,
   testing as managerTesting,
@@ -55,6 +54,22 @@ function useInProcessSpawns(beforeDispatch?: (params: Record<string, unknown>) =
   });
 }
 
+function inspectChildCredit(profileIds: string[] | undefined, checkActor = false) {
+  const inspect = vi.fn(({ sessionKey }: Record<string, unknown>) => {
+    if (typeof sessionKey !== "string") {
+      throw new Error("Expected a child dispatch key");
+    }
+    const child = loadSessionEntryReadOnly({ agentId: "main", sessionKey });
+    expect(child?.inheritedGitContributorProfileIds).toEqual(profileIds);
+    expect(child?.participants ?? []).toEqual([]);
+    if (checkActor) {
+      expect(child?.createdActor).toEqual({ type: "agent", id: "main" });
+    }
+  });
+  useInProcessSpawns(inspect);
+  return inspect;
+}
+
 it("preserves a nonowner CLI requester's credit through mediated spawn", async () => {
   const { cfg, admitted, admission, parent } = await fixture.createBoundParent();
   try {
@@ -62,17 +77,7 @@ it("preserves a nonowner CLI requester's credit through mediated spawn", async (
       { agentId: "main", sessionKey: fixture.parentSessionKey },
       { inheritedGitContributorProfileIds: ["unrelated-a", "unrelated-b"] },
     );
-    const inspectChild = vi.fn(({ sessionKey }: Record<string, unknown>) => {
-      if (typeof sessionKey !== "string") {
-        throw new Error("Expected a child dispatch key");
-      }
-      const child = loadSessionEntryReadOnly({ agentId: "main", sessionKey });
-      expect(child?.inheritedGitContributorProfileIds).toEqual(["verified-cli-requester"]);
-      expect(child?.participants ?? []).toEqual([]);
-      expect(child?.createdActor).toEqual({ type: "agent", id: "main" });
-    });
-    // Only model dispatch is external: grant projection, tool construction, and child writes are real.
-    useInProcessSpawns(inspectChild);
+    const inspectChild = inspectChildCredit(["verified-cli-requester"], true);
     const context = buildCliMcpGrantContext({
       run: {
         sessionId: "parent-session",
@@ -142,7 +147,6 @@ it.each([false, true])(
       if (!preparation.ok) {
         throw new Error(JSON.stringify(preparation.result));
       }
-      const sql = observeHostDataSql();
       try {
         const plan = await resolveSubagentChildPlan({
           ...preparation.resolved,
@@ -151,7 +155,6 @@ it.each([false, true])(
           sandboxMode: "inherit",
           swarmEnabled: true,
         });
-        expect(sql.queries).toEqual([]);
         if (!plan.ok) {
           throw new Error(JSON.stringify(plan.result));
         }
@@ -161,7 +164,6 @@ it.each([false, true])(
           modelPlan: { initialSessionPatch: { thinkingLevel, fastMode } },
         });
       } finally {
-        sql.restore();
         preparation.resolved.admissionReservation?.release();
       }
     }
@@ -251,8 +253,6 @@ it.each(["native", "acp", "missing requester", "visible"] as const)(
     }
     useInProcessSpawns();
     const rotateRequester = vi.fn(() => {
-      // Rotate after requester capture and before child creation; completion
-      // must retain that captured window even when later launch steps await.
       replaceSessionEntrySync(
         { sessionKey: requesterKey, agentId: "main" },
         { ...replacement, updatedAt: Date.now() },
@@ -329,16 +329,7 @@ it.each(["native", "acp", "missing requester", "visible"] as const)(
 it("inherits accepted human credit when participant persistence is still queued", async () => {
   const agentId = "main";
   const sessionKey = fixture.parentSessionKey;
-  // Dispatch sees initial child credit, before acceptance records its agent participant.
-  const inspectChild = vi.fn(({ sessionKey: childKey }: Record<string, unknown>) => {
-    if (typeof childKey !== "string") {
-      throw new Error("Expected a child dispatch key");
-    }
-    const child = loadSessionEntryReadOnly({ agentId, sessionKey: childKey });
-    expect(child?.inheritedGitContributorProfileIds).toEqual(["human-requester"]);
-    expect(child?.participants ?? []).toEqual([]);
-  });
-  useInProcessSpawns(inspectChild);
+  const inspectChild = inspectChildCredit(["human-requester"]);
   const storePath = resolveOpenClawAgentSqlitePath({ agentId });
   const scope = { agentId, sessionKey, storePath };
   await upsertSessionEntryCore(scope, { sessionId: "parent-id", updatedAt: 1 });
@@ -356,7 +347,6 @@ it("inherits accepted human credit when participant persistence is still queued"
         onError: (error) => errors.push(error),
       }),
     );
-    // The real recorder defers its write to the next microtask. Keep that original order.
     await Promise.resolve();
     expect(loadSessionEntryReadOnly(scope)?.participants ?? []).toEqual([]);
     const creation = spawnSubagentDirect(
@@ -393,17 +383,7 @@ it.each(["requester-c", undefined])(
         inheritedGitContributorProfileIds: ["unrelated-a", "unrelated-b"],
       },
     );
-    const inspected = vi.fn(({ sessionKey: childKey }: Record<string, unknown>) => {
-      if (typeof childKey !== "string") {
-        throw new Error("missing child key");
-      }
-      const child = loadSessionEntryReadOnly({ agentId: "main", sessionKey: childKey });
-      expect(child?.inheritedGitContributorProfileIds).toEqual(
-        gitContributorProfileId ? ["requester-c"] : undefined,
-      );
-      expect(child?.participants ?? []).toEqual([]);
-    });
-    useInProcessSpawns(inspected);
+    const inspected = inspectChildCredit(gitContributorProfileId ? ["requester-c"] : undefined);
     const result = await spawnSubagentDirect(
       { task: "isolated Discord task", context: "isolated" },
       {

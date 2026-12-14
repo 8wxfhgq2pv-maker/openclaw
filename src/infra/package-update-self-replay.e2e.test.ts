@@ -10,13 +10,14 @@ import { writePackageDistInventory } from "../../scripts/lib/package-dist-invent
 import { createStateSchemaInlinePlugin } from "../../scripts/lib/state-schema-inline-plugin.mts";
 import { useAutoCleanupTempDirTracker } from "../../test/helpers/temp-dir.js";
 import { writePackageRoot } from "./package-update-steps.test-support.js";
+import { runtimeProcessEntrypoints } from "./runtime-process-entrypoints.js";
 
 const exec = promisify(execFile);
 const schemas = createStateSchemaInlinePlugin();
 const dirs = useAutoCleanupTempDirTracker(afterEach);
+const localOverrideWorker = runtimeProcessEntrypoints.packageLocalOverrides;
+const localOverrideWorkerPackagePath = path.posix.join("dist", localOverrideWorker.distWorkerPath);
 
-// Copy the real published JS and available native packages into the installation.
-// No repository node_modules link may keep the moved updater's dependencies alive.
 async function copyRuntime(root: string): Promise<void> {
   const manifest = fileURLToPath(import.meta.resolve("@openclaw/fs-safe/package.json"));
   const require = createRequire(manifest);
@@ -135,17 +136,25 @@ it.each(["success", "doctor failure", "unchanged", "legacy", "late recovery refu
           name: schemas.name,
           setup(bundle) {
             bundle.onLoad({ filter: /./ }, ({ path: modulePath }) => {
-              // This is a one-shot build, not a watched esbuild context.
-              const result = schemas.load.call({ addWatchFile() {} }, modulePath);
+              const result = schemas.load.handler.call({ addWatchFile() {} }, modulePath);
               return result ? { contents: result.code, loader: result.moduleType } : undefined;
             });
           },
         },
       ],
-      external: ["@openclaw/fs-safe", "@openclaw/fs-safe/*"],
+      external: ["@openclaw/fs-safe", "@resvg/resvg-js"],
       banner: {
         js: 'import { createRequire as createFixtureRequire } from "node:module"; const require = createFixtureRequire(import.meta.url);',
       },
+      logLevel: "silent",
+    });
+    await build({
+      entryPoints: [path.resolve(localOverrideWorker.sourceModulePath)],
+      outfile: path.join(source, ...localOverrideWorkerPackagePath.split("/")),
+      bundle: true,
+      platform: "node",
+      format: "esm",
+      target: "node22",
       logLevel: "silent",
     });
     await fs.cp(source, candidateSource, { recursive: true });
@@ -165,7 +174,7 @@ it.each(["success", "doctor failure", "unchanged", "legacy", "late recovery refu
         await fs.rm(path.join(directory, "dist/postinstall-content-inventory.json"));
         await fs.writeFile(
           path.join(directory, "dist/postinstall-inventory.json"),
-          JSON.stringify(["dist/index.js", "dist/updater.mjs"]),
+          JSON.stringify(["dist/index.js", "dist/updater.mjs", localOverrideWorkerPackagePath]),
         );
       }
       await run(

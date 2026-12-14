@@ -1,4 +1,3 @@
-// Imported by a dispatch-from-config entrypoint to keep its mocked suite in one Vitest module graph.
 import { AsyncResource } from "node:async_hooks";
 import path from "node:path";
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
@@ -36,6 +35,7 @@ import {
   mockPluginBinding,
   mockPluginBindingClaim,
   mocks,
+  mockSessionStorePath,
   runtimePluginMocks,
   sessionBindingMocks,
   sessionStoreMocks,
@@ -269,26 +269,11 @@ describe("dispatchReplyFromConfig", () => {
   });
 
   for (const [name, commandSource, expectedSessionKey] of [
-    // Regression test for the native redirect session-key contract:
-    // when a native command targets a different session via
-    // `CommandTargetSessionKey`, the agent runtime resolves its
-    // `params.sessionKey` as `CommandTargetSessionKey ?? SessionKey`
-    // (see `get-reply.ts`). Routed reply delivery must mirror that so
-    // `agent_end` (fired with the runtime sessionKey) and the outbound
-    // `message_sending` hook (fired with `OutboundSessionContext.key`)
-    // see the same canonical key. Without this alignment, plugins
-    // correlating per-turn state across `agent_end` and `message_sending`
-    // would receive divergent keys on every native redirect.
     [
       "routes native-command-redirect replies using the redirect target sessionKey for outbound delivery",
       "native",
       "agent:main:telegram:direct:999",
     ],
-    // Companion regression test: for non-native commands the routed
-    // reply must keep the inbound `SessionKey` as both the canonical
-    // session key and the policy key, even if `CommandTargetSessionKey`
-    // happens to be set on the context. This guards against accidental
-    // generalization of the native-redirect branch.
     [
       "routes non-native (text) command replies using the inbound sessionKey for outbound delivery",
       "text",
@@ -537,8 +522,6 @@ describe("dispatchReplyFromConfig", () => {
 
   it("records the routing channel id ahead of surface and provider", async () => {
     setNoAbort();
-    // SDK plugin channels may set only OriginatingChannel, and it is the id
-    // outbound rows record; it must win over Surface/Provider variants.
     await dispatchReplyFromConfig({
       ctx: buildTestCtx({
         OriginatingChannel: "clickclack",
@@ -624,11 +607,6 @@ describe("dispatchReplyFromConfig", () => {
   });
 
   it("does not stamp a command target's UUID under the source session key", async () => {
-    // Native command turn: runs in the source conversation but targets a
-    // different session. resolveSessionStoreLookup is command-target-aware, so
-    // its entry is the *target's* — while the lifecycle reports the *source*
-    // key. The UUID must NOT be attached here, to avoid mis-associating a
-    // session id with the wrong session key (agentweave#187).
     setNoAbort();
     sessionStoreMocks.currentEntry = {
       sessionId: "target-session-uuid-9999",
@@ -822,8 +800,6 @@ describe("dispatchReplyFromConfig", () => {
     expect(inboundClaimCall?.[1]?.conversationId).toBe("conversation-1");
     expect(inboundClaimCall?.[1]?.parentConversationId).toBe("parent-1");
     expect(inboundClaimCall?.[1]?.content).toBe("who are you");
-    // Context OwnerAllowFrom authorizes commands but no longer grants owner status;
-    // only commands.ownerAllowFrom or operator.admin does (operator.write here does not).
     expect(inboundClaimCall?.[1]?.senderIsOwner).toBe(false);
     expect(inboundClaimCall?.[1]).not.toHaveProperty("gatewayClientScopes");
     expect(inboundClaimCall?.[2]?.channelId).toBe("discord");
@@ -980,7 +956,7 @@ describe("dispatchReplyFromConfig", () => {
               sessionKey,
               sessionId,
               expectedSessionId: sessionId,
-              storePath: "/tmp/mock-sessions.json",
+              storePath: mockSessionStorePath,
               kind: "visible",
               resetTriggered: false,
             })
@@ -1046,9 +1022,9 @@ describe("dispatchReplyFromConfig", () => {
         expect(stageSandboxMediaMocks.stageSandboxMedia).toHaveBeenCalledOnce();
         const operation = dispatchHarness.getSessionControllerOperation(sessionKey);
         expect(operation).toBeDefined();
-        expect(
-          isSessionControllerWorkActive("/tmp/mock-sessions.json", [sessionKey, sessionId]),
-        ).toBe(true);
+        expect(isSessionControllerWorkActive(mockSessionStorePath, [sessionKey, sessionId])).toBe(
+          true,
+        );
         if (existingOperation) {
           expect(operation).toBe(existingOperation);
           existingOperation.complete();
@@ -1057,11 +1033,11 @@ describe("dispatchReplyFromConfig", () => {
         abort.abort(cancellation);
         mutation = externalLifecycleRequest.runInAsyncScope(async () =>
           runSessionMutation({
-            scope: "/tmp/mock-sessions.json",
+            scope: mockSessionStorePath,
             identities: [sessionKey, sessionId],
             kind: "reset",
             policy: "preempt",
-            preempt: { activeRun: "abort", waitingInputs: "cancel" },
+            preempt: { cause: "reset", activeRun: "abort", waitingInputs: "cancel" },
             prepare: async () => {
               mutationPrepared = true;
             },
@@ -1081,9 +1057,9 @@ describe("dispatchReplyFromConfig", () => {
         });
         expect(cleanupFinished).toBe(false);
         expect(mutationRan).toBe(false);
-        expect(
-          hasSessionControllerQueuedWork("/tmp/mock-sessions.json", [sessionKey, sessionId]),
-        ).toBe(true);
+        expect(hasSessionControllerQueuedWork(mockSessionStorePath, [sessionKey, sessionId])).toBe(
+          true,
+        );
         expect(dispatchHarness.getSessionControllerOperation(sessionKey)).toBe(
           existingOperation ? undefined : operation,
         );
@@ -1097,9 +1073,9 @@ describe("dispatchReplyFromConfig", () => {
         await dispatchSettled;
         expect(cleanupFinished).toBe(true);
         expect(mutationRan).toBe(true);
-        expect(
-          isSessionControllerWorkActive("/tmp/mock-sessions.json", [sessionKey, sessionId]),
-        ).toBe(false);
+        expect(isSessionControllerWorkActive(mockSessionStorePath, [sessionKey, sessionId])).toBe(
+          false,
+        );
         expect(dispatchHarness.getSessionControllerOperation(sessionKey)).toBeUndefined();
         expect(dispatchResult).toHaveBeenCalledOnce();
         expect(dispatchFailure).not.toHaveBeenCalled();
@@ -1151,19 +1127,17 @@ describe("dispatchReplyFromConfig", () => {
       expect(hookMocks.runner.runInboundClaimForPluginOutcome).toHaveBeenCalledOnce();
     });
     expect(dispatchHarness.getSessionControllerOperation(sessionKey)).toBeDefined();
-    expect(isSessionControllerWorkActive("/tmp/mock-sessions.json", [sessionKey, sessionId])).toBe(
-      true,
-    );
+    expect(isSessionControllerWorkActive(mockSessionStorePath, [sessionKey, sessionId])).toBe(true);
 
     let mutationRan = false;
     const mutation = externalLifecycleRequest.runInAsyncScope(
       async () =>
         await runSessionMutation({
-          scope: "/tmp/mock-sessions.json",
+          scope: mockSessionStorePath,
           identities: [sessionKey, sessionId],
           prepare: async () => {
             await interruptSessionControllerEffects({
-              scope: "/tmp/mock-sessions.json",
+              scope: mockSessionStorePath,
               identities: [sessionKey, sessionId],
             });
           },
@@ -1207,7 +1181,7 @@ describe("dispatchReplyFromConfig", () => {
       sessionKey,
       sessionId,
       expectedSessionId: sessionId,
-      storePath: "/tmp/mock-sessions.json",
+      storePath: mockSessionStorePath,
       kind: "visible",
       resetTriggered: false,
     });
@@ -1237,9 +1211,7 @@ describe("dispatchReplyFromConfig", () => {
     await vi.waitFor(() => {
       expect(hookMocks.runner.runInboundClaimForPluginOutcome).toHaveBeenCalledOnce();
     });
-    expect(isSessionControllerWorkActive("/tmp/mock-sessions.json", [sessionKey, sessionId])).toBe(
-      true,
-    );
+    expect(isSessionControllerWorkActive(mockSessionStorePath, [sessionKey, sessionId])).toBe(true);
 
     existingOperation.complete();
     expect(dispatchHarness.getSessionControllerOperation(sessionKey)).toBeUndefined();
@@ -1249,11 +1221,11 @@ describe("dispatchReplyFromConfig", () => {
     const mutation = externalLifecycleRequest.runInAsyncScope(
       async () =>
         await runSessionMutation({
-          scope: "/tmp/mock-sessions.json",
+          scope: mockSessionStorePath,
           identities: [sessionKey, sessionId],
           kind: "reset",
           policy: "preempt",
-          preempt: { activeRun: "abort", waitingInputs: "cancel" },
+          preempt: { cause: "reset", activeRun: "abort", waitingInputs: "cancel" },
           prepare: async () => {
             mutationPrepared = true;
           },
@@ -1298,7 +1270,7 @@ describe("dispatchReplyFromConfig", () => {
       sessionKey,
       sessionId,
       expectedSessionId: sessionId,
-      storePath: "/tmp/mock-sessions.json",
+      storePath: mockSessionStorePath,
       kind: "visible",
       resetTriggered: false,
     });
@@ -1329,11 +1301,11 @@ describe("dispatchReplyFromConfig", () => {
     let mutationRan = false;
     const mutation = runWithReplyOperationLifecycleAdmission(ownerOperation, async () =>
       runSessionMutation({
-        scope: "/tmp/mock-sessions.json",
+        scope: mockSessionStorePath,
         identities: [sessionKey, sessionId],
         prepare: async () => {
           await interruptSessionControllerEffects({
-            scope: "/tmp/mock-sessions.json",
+            scope: mockSessionStorePath,
             identities: [sessionKey, sessionId],
           });
         },
@@ -1416,11 +1388,11 @@ describe("dispatchReplyFromConfig", () => {
     const mutation = externalLifecycleRequest.runInAsyncScope(
       async () =>
         await runSessionMutation({
-          scope: "/tmp/mock-sessions.json",
+          scope: mockSessionStorePath,
           identities: [sessionKey, sessionId],
           prepare: async () => {
             await interruptSessionControllerEffects({
-              scope: "/tmp/mock-sessions.json",
+              scope: mockSessionStorePath,
               identities: [sessionKey, sessionId],
             });
           },
@@ -1779,8 +1751,6 @@ describe("dispatchReplyFromConfig", () => {
     );
 
     expect(result).toEqual({ queuedFinal: false, counts: { tool: 0, block: 0, final: 0 } });
-    // The aborted skip queues nothing; the sink must name the branch so the
-    // kernel's zero-count warning is attributable to a benign abort.
     expect(processedOutcome).toEqual({ outcome: "skipped", reason: "reply_operation_aborted" });
     expect(sessionBindingMocks.touch).not.toHaveBeenCalled();
     expect(hookMocks.runner.runInboundClaimForPluginOutcome).not.toHaveBeenCalled();
@@ -1883,4 +1853,3 @@ describe("dispatchReplyFromConfig", () => {
     expect(replyResolver).not.toHaveBeenCalled();
   });
 });
-/* oxlint-disable max-lines -- TODO: split this grandfathered oversized file. */

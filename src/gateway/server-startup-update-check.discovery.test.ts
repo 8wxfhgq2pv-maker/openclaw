@@ -2,11 +2,11 @@ import { expect, it, vi } from "vitest";
 import { currentUpdateCheckLifecycle } from "../infra/update-check-lifecycle.js";
 import { closeOpenClawStateDatabaseForTest } from "../state/openclaw-state-db.js";
 import { createTestGatewayScheduler } from "../test-utils/gateway-scheduler-clock.js";
+import { createCommandResult } from "../test-utils/npm-spec-install-test-helpers.js";
 import { createOpenClawTestState } from "../test-utils/openclaw-test-state.js";
 import { createDeferredGatewayUpdateCheck } from "./server-startup-update-check.js";
 
 const command = vi.hoisted(() => vi.fn());
-// Observe the process boundary; keep update policy, discovery, and lifecycle real.
 vi.mock("../process/exec.js", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../process/exec.js")>()),
   runCommandWithTimeout: command,
@@ -18,14 +18,9 @@ it.each([false, true])(
     const state = await createOpenClawTestState({ label: "startup-install-discovery" });
     const scheduler = createTestGatewayScheduler();
     await import("../infra/update-startup.js");
-    command.mockReset().mockResolvedValue({
-      code: 1,
-      stdout: "",
-      stderr: "synthetic unavailable command",
-      signal: null,
-      killed: false,
-      termination: "exit",
-    });
+    command
+      .mockReset()
+      .mockResolvedValue(createCommandResult({ code: 1, stderr: "synthetic unavailable command" }));
     const owner = createDeferredGatewayUpdateCheck({
       scheduler,
       getConfig: () => ({ update: { checkOnStart } }),

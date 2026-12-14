@@ -5,6 +5,7 @@ import {
   createControlUiMockGatewayInitScript,
 } from "../test-helpers/control-ui-e2e.ts";
 import { createControlUiSessionRow as sessionRow } from "../test-helpers/control-ui-session-fixtures.ts";
+import { createControlUiE2eContextOptions } from "./control-ui-e2e-suite.test-support.ts";
 import {
   controlUiSessionUrl,
   createSessionManagementE2eSuite,
@@ -13,12 +14,7 @@ import {
 import { catalogList, expectVisible, mockRequests } from "./sidebar-assertions.test-support.ts";
 
 const suite = createSessionManagementE2eSuite();
-const pageOptions = {
-  colorScheme: "dark",
-  locale: "en-US",
-  serviceWorkers: "block",
-  viewport: { height: 900, width: 1280 },
-} as const;
+const pageOptions = { colorScheme: "dark", ...createControlUiE2eContextOptions() } as const;
 
 const MAIN_KEY = "agent:main:main";
 const RESEARCH_KEY = "agent:main:research";
@@ -69,7 +65,6 @@ suite.define(() => {
     async ({ catalog, gesture }) => {
       await suite.withPage(pageOptions, async ({ context, page }) => {
         const scenario = catalog ? catalogSessionsMock() : sessionsMock();
-        // Browser-created tabs need the fixture before their first document loads.
         await context.route("**" + CONTROL_UI_BOOTSTRAP_CONFIG_PATH, (route) =>
           route.fulfill({ json: createControlUiMockBootstrapConfig(scenario) }),
         );
@@ -116,7 +111,11 @@ suite.define(() => {
         await expectVisible(sidebar, false);
         expect(await sessionTab.locator(".sidebar-rail").isVisible()).toBe(true);
         await expect
-          .poll(async () => (await sessionTab.locator("main.content").boundingBox())?.x)
+          .poll(() =>
+            sessionTab
+              .locator("main.content")
+              .evaluate((main) => main.getBoundingClientRect().left + main.clientLeft),
+          )
           .toBe(52);
         expect(await page.locator("openclaw-app-sidebar .sidebar-shell").isVisible()).toBe(true);
         await sessionTab.keyboard.press("ControlOrMeta+B");

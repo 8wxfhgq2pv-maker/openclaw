@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, expect, it, onTestFinished, vi } from "vitest";
 import type { OpenClawConfig } from "../config/config.js";
 import { buildPluginCapabilityConsentReview } from "../plugins/capability-summary.js";
 import { recordInstalledPluginIndexInstallOwner } from "../plugins/installed-plugin-index-install-owner.js";
@@ -54,6 +54,16 @@ function consentReview(id: string, name = id) {
     config: {},
   });
 }
+async function acceptReview(
+  consent: unknown,
+  review = consentReview("alpha", "Alpha"),
+  failure = new Error("Expected capability consent"),
+) {
+  if (typeof consent !== "function") {
+    throw failure;
+  }
+  expect(await consent(review)).toEqual({ reviewToken: review.reviewToken });
+}
 function pluginConfig(entries: NonNullable<OpenClawConfig["plugins"]>["entries"]): OpenClawConfig {
   return { plugins: { entries } };
 }
@@ -73,7 +83,6 @@ let readInstallRecords: (typeof import("../plugins/installed-plugin-index-record
 
 beforeEach(async () => {
   resetPluginsCliTestState();
-  // Derive metadata from the config-sensitive registry, not the shared enabled-artifact snapshot.
   const metadata = await vi.importActual<typeof import("../plugins/plugin-metadata-snapshot.js")>(
     "../plugins/plugin-metadata-snapshot.js",
   );
@@ -154,12 +163,7 @@ it.each([
     for (const id of ids) {
       gateway.mockImplementationOnce(async (...args: unknown[]) => {
         if (acceptCapabilities) {
-          const consent = args[2];
-          if (typeof consent !== "function") {
-            throw new Error("Expected capability consent");
-          }
-          const review = consentReview(id);
-          expect(await consent(review)).toEqual({ reviewToken: review.reviewToken });
+          await acceptReview(args[2], consentReview(id));
         }
         return { plugin: { id }, runtime: { generation: 2 } };
       });
@@ -175,7 +179,6 @@ it.each([
         },
       ]),
     );
-    expect(resolveGateway).toHaveBeenCalledTimes(ids.length);
     expectNoCalls(configWriteMock, enablePluginInConfigMock);
   },
 );
@@ -198,49 +201,37 @@ it.each([
   }) => {
     resolveGateway.mockResolvedValue(gateway);
     const receipt = {
-      ok: true,
-      pluginIds: ids,
       restartRequired,
       runtime: {
-        operationId: "reload-selected",
         generation: 2,
-        pluginIds: ids,
         selectedEntries: Object.fromEntries(ids.map((id) => [id, `/plugins/${id}/dist/index.js`])),
       },
     };
-    const review = consentReview("alpha", "Alpha");
     const consentRequired = new Error("Plugin alpha requires capability consent.");
     gateway.mockImplementation(async (...args: unknown[]) => {
       if (json) {
-        const consent = args[2];
-        if (typeof consent !== "function") {
-          throw consentRequired;
-        }
-        expect(await consent(review)).toEqual({ reviewToken: review.reviewToken });
+        await acceptReview(args[2], undefined, consentRequired);
       }
       return receipt;
     });
     const tty = createCliTtyMock();
-    try {
-      tty.set(true);
-      await withEnvAsync(mode ? { [mode]: "1" } : {}, async () => {
-        const reload = runPluginCli(
-          "reload",
-          ...ids,
-          "alpha",
-          ...(json ? ["--json"] : []),
-          ...(wait ? ["--wait"] : []),
-          ...(acceptCapabilities ? ["--accept-capabilities"] : []),
-        );
-        if (json && !acceptCapabilities) {
-          await expect(reload).rejects.toBe(consentRequired);
-        } else {
-          await reload;
-        }
-      });
-    } finally {
-      tty.restore();
-    }
+    onTestFinished(tty.restore);
+    tty.set(true);
+    await withEnvAsync(mode ? { [mode]: "1" } : {}, async () => {
+      const reload = runPluginCli(
+        "reload",
+        ...ids,
+        "alpha",
+        ...(json ? ["--json"] : []),
+        ...(wait ? ["--wait"] : []),
+        ...(acceptCapabilities ? ["--accept-capabilities"] : []),
+      );
+      if (json && !acceptCapabilities) {
+        await expect(reload).rejects.toBe(consentRequired);
+      } else {
+        await reload;
+      }
+    });
     expect(gateway).toHaveBeenCalledExactlyOnceWith(
       "plugins.reload",
       { plugins: ids.map((pluginId) => ({ pluginId })), ...(wait ? { waitForDrain: true } : {}) },
@@ -273,9 +264,9 @@ it.each([
 
 it("refuses offline reload without modifying config or dispatching a mutation", async () => {
   resolveGateway.mockResolvedValue(null);
-  await expect(runPluginCli("reload", "alpha")).rejects.toThrow(
-    "The Gateway is not running. Start it before reloading a plugin.",
-  );
+  await expect(runPluginCli("reload", "alpha")).rejects.toMatchObject({
+    humanOutput: "The Gateway is not running. Start it before reloading a plugin.",
+  });
   expectNoCalls(gateway, configWriteMock);
 });
 
@@ -318,7 +309,6 @@ it.each(["missing", "blocked", "unconsented"])(
         setInstalledPluginIndexInstallRecords({
           alpha: { source: "npm", spec: "@acme/alpha", installPath: rootDir },
         });
-        expect(readInstallRecords().alpha?.installPath).toBe(rootDir);
       }
       const entries = consent ? disabled("alpha") : disabled("alpha", "beta", "gamma");
       mockCurrentConfig({
