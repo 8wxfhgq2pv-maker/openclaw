@@ -159,6 +159,20 @@ it("coalesces the real token exchange and reopens durable rotation rather than s
   await expectToken();
   expect(network).toHaveBeenCalledOnce();
 });
+
+it("seeds a refresh-token-only grant without writing undefined optional credential fields", async () => {
+  const oauth = current.plugins.entries["google-meet"].config.oauth;
+  Reflect.deleteProperty(oauth, "accessToken");
+  Reflect.deleteProperty(oauth, "expiresAt");
+  const network = stubFetch(async (url, init) => {
+    await assertRequest(url, init);
+    return Response.json(rotated);
+  });
+  await expectToken();
+  await reopen();
+  await expectToken();
+  expect(network).toHaveBeenCalledOnce();
+});
 it.each(["nested-invalid-grant"] as const)(
   "does not replay %s through the configured owner",
   async () => {
