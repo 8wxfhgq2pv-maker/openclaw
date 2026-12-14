@@ -578,6 +578,40 @@ export async function preflightUpdateCommandSchemas(params: {
       }
     }
   }
+  if (opts.dryRun) {
+    const { hasReleaseUpdateOwner, resolvePrefix } = await import("../../update/store.js");
+    if (await hasReleaseUpdateOwner(process.env)) {
+      try {
+        const { assertManagedGatewayArtifactPublication } =
+          await import("./update-command-service-revalidation.js");
+        const slot = path.join(resolvePrefix(process.env), "openclaw");
+        await assertManagedGatewayArtifactPublication({
+          roots: [...new Set([root, slot])],
+          env: process.env,
+          timeoutMs: updateStepTimeoutMs,
+          assertCurrent: () => {},
+          selected: service,
+          updateInstallKind: updateInstallKind === "git" ? "git" : "package",
+          shouldRestart,
+          phase: "before-stop",
+        });
+      } catch (error) {
+        if (
+          error instanceof UpdatePreMutationError &&
+          error.reason === "runtime-artifact-publication"
+        ) {
+          preflightNotes.push(`Would refuse update: ${error.message}`);
+          preflightFailures.push({
+            reason: error.reason,
+            message: error.message,
+            failureFacts: error.failureFacts,
+          });
+        } else {
+          throw error;
+        }
+      }
+    }
+  }
   if (!opts.dryRun && hasSchemaRefusal(packageSchemaPreflight)) {
     await refuseUpdate(
       "database-schema-preflight",

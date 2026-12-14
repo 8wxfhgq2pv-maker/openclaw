@@ -571,6 +571,36 @@ export async function prepareUpdate(params: {
         );
       }
       await verifyServingRelease(serving);
+      const assertSharedInstallSiblings = async () => {
+        const { assertManagedGatewayArtifactPublication } =
+          await import("../cli/update-cli/update-command-service-revalidation.js");
+        const { maybeStopManagedServiceBeforeMutableUpdate } =
+          await import("../cli/update-cli/update-command-service-maintenance.js");
+        const selected = await maybeStopManagedServiceBeforeMutableUpdate({
+          root: serving.root,
+          updateInstallKind: "package",
+          shouldRestart: true,
+          jsonMode: true,
+          timeoutMs: remainingMs(),
+          phase: "inspect",
+        }).catch(() => undefined);
+        const slot = path.join(prefix, "openclaw");
+        const roots = [serving.root];
+        if ((await fs.lstat(slot).catch(() => null)) !== null) {
+          roots.unshift(slot);
+        }
+        await assertManagedGatewayArtifactPublication({
+          roots: [...new Set(roots)],
+          env,
+          timeoutMs: remainingMs(),
+          assertCurrent: () => {},
+          selected: selected?.serviceUpdateVerdict?.kind === "owned" ? selected : undefined,
+          updateInstallKind: "package",
+          shouldRestart: true,
+          phase: "before-stop",
+        });
+      };
+      await assertSharedInstallSiblings();
       releaseRoot = await publishStaging(staging);
       staging = undefined;
       if (target.kind === "git") {
@@ -646,6 +676,7 @@ export async function prepareUpdate(params: {
         },
       });
       await verifyServingRelease(serving);
+      await assertSharedInstallSiblings();
       const trialTarget = path.relative(prefix, releaseRoot);
       try {
         await createTrialPending(
