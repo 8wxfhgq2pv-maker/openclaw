@@ -13,7 +13,7 @@ import { createMockGatewayService } from "../daemon/service.test-helpers.js";
 import { readGatewayLockProcessNamespace } from "../infra/gateway-lock-payload.js";
 import { readGatewayLockProcessStartTime } from "../infra/gateway-lock-process.js";
 import { acquireGatewayStateOwner } from "../infra/gateway-state-owner.js";
-import * as retry from "../infra/retry.js";
+import * as retryInfra from "../infra/retry.js";
 import { resolveRuntimeWorkerArgv, resolveRuntimeWorkerUrl } from "../infra/runtime-worker-url.js";
 import {
   getUpdateRunAsync,
@@ -62,7 +62,7 @@ import { readTrial, resolvePrefix, switchLink, writeTrial } from "./store.js";
 import * as targets from "./target.js";
 import { resolveTarget } from "./target.js";
 
-const runRetry = retry.retryAsync;
+const runRetry = retryInfra.retryAsync;
 
 const exec = promisify(execFile);
 
@@ -572,13 +572,14 @@ process.exit(1);
     await fs.mkdir(staging);
     const releaseRoot = path.join(staging, "openclaw");
     const wait = vi.fn(async () => {});
-    vi.spyOn(retry, "retryAsync").mockImplementation((fn, options) =>
+    vi.spyOn(retryInfra, "retryAsync").mockImplementation((fn, options) =>
       runRetry(fn, { ...(typeof options === "object" ? options : {}), sleep: wait }),
     );
     const rename = fs.rename.bind(fs);
     let denials = 0;
     vi.spyOn(fs, "rename").mockImplementation(async (from, to) => {
-      if (String(to) === releaseRoot && denials++ === 0) {
+      if (String(to) === releaseRoot && denials === 0) {
+        denials += 1;
         throw Object.assign(new Error("EPERM: operation not permitted, rename"), {
           code: "EPERM",
         });

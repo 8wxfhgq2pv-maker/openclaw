@@ -4,6 +4,7 @@ import { satisfies } from "semver";
 import { isBunRuntime } from "../daemon/runtime-binary.js";
 import { extractArchive, inspectTarArchive, readArchiveEntry } from "../infra/archive.js";
 import { formatErrorMessage } from "../infra/errors.js";
+import { renamePackageRootWithWindowsRetries } from "../infra/package-update-filesystem.js";
 import { readBuiltGatewayBuildId } from "../infra/update-git-runtime.js";
 import { npmInstallScriptsAllowArgs, resolveNpmLifecyclePolicy } from "../infra/update-global.js";
 import {
@@ -202,7 +203,14 @@ export async function preparePackage(params: {
         prefix,
       );
       const { globalRoot } = resolveNpmGlobalPrefixLayoutFromPrefix(prefix);
-      await fs.rename(path.join(globalRoot, "openclaw"), releaseRoot);
+      // Windows AV/indexer locks on a freshly written tree can deny one rename;
+      // reuse the package-root retry owner instead of failing prepare:install.
+      await renamePackageRootWithWindowsRetries(
+        path.join(globalRoot, "openclaw"),
+        releaseRoot,
+        () => {},
+        { operation: "staging" },
+      );
       await fs.rm(prefix, { recursive: true });
       await fs.rm(archivePath);
     }

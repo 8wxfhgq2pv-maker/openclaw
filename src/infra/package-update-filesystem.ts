@@ -172,7 +172,7 @@ export async function backupNpmPackageRoot(
   );
 }
 
-async function renamePackageRootWithWindowsRetries(
+export async function renamePackageRootWithWindowsRetries(
   source: string,
   destination: string,
   assertCurrent: () => void,
