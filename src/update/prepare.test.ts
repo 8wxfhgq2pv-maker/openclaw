@@ -13,6 +13,7 @@ import { createMockGatewayService } from "../daemon/service.test-helpers.js";
 import { readGatewayLockProcessNamespace } from "../infra/gateway-lock-payload.js";
 import { readGatewayLockProcessStartTime } from "../infra/gateway-lock-process.js";
 import { acquireGatewayStateOwner } from "../infra/gateway-state-owner.js";
+import * as retry from "../infra/retry.js";
 import { resolveRuntimeWorkerArgv, resolveRuntimeWorkerUrl } from "../infra/runtime-worker-url.js";
 import {
   getUpdateRunAsync,
@@ -60,6 +61,8 @@ import { prepareUpdate } from "./run.js";
 import { readTrial, resolvePrefix, switchLink, writeTrial } from "./store.js";
 import * as targets from "./target.js";
 import { resolveTarget } from "./target.js";
+
+const runRetry = retry.retryAsync;
 
 const exec = promisify(execFile);
 
@@ -528,6 +531,82 @@ if (args[0] === 'pack') {
       );
     },
   );
+
+  it("retries one transient EPERM when staging the npm package root on Windows", async () => {
+    const packed = path.join(root, "package");
+    await fs.mkdir(packed);
+    await fs.writeFile(
+      path.join(packed, "package.json"),
+      JSON.stringify({ name: "openclaw", version: "2026.12.11", engines: { node: ">=1" } }),
+    );
+    const archive = path.join(root, "openclaw.tgz");
+    await exec("tar", ["-czf", archive, "-C", root, "package"]);
+    const npm = await executable(
+      "npm",
+      `
+const fs = require('node:fs');
+const path = require('node:path');
+const args = process.argv.slice(2);
+if (args[0] === '--version') {
+  process.stdout.write('11.0.0\\n');
+  return;
+}
+if (args[0] === 'config' && args[1] === 'get') {
+  process.stdout.write('/tmp/openclaw-fixture-npmrc\\n');
+  return;
+}
+if (args[0] === 'install') {
+  const prefix = args[args.indexOf('--prefix') + 1];
+  const dest = path.join(prefix, 'lib', 'node_modules', 'openclaw');
+  fs.mkdirSync(dest, { recursive: true });
+  fs.writeFileSync(path.join(dest, 'package.json'), JSON.stringify({
+    name: 'openclaw',
+    version: '2026.12.11',
+  }));
+  return;
+}
+process.exit(1);
+`,
+    );
+    const staging = path.join(root, "staging");
+    await fs.mkdir(staging);
+    const releaseRoot = path.join(staging, "openclaw");
+    const wait = vi.fn(async () => {});
+    vi.spyOn(retry, "retryAsync").mockImplementation((fn, options) =>
+      runRetry(fn, { ...(typeof options === "object" ? options : {}), sleep: wait }),
+    );
+    const rename = fs.rename.bind(fs);
+    let denials = 0;
+    vi.spyOn(fs, "rename").mockImplementation(async (from, to) => {
+      if (String(to) === releaseRoot && denials++ === 0) {
+        throw Object.assign(new Error("EPERM: operation not permitted, rename"), {
+          code: "EPERM",
+        });
+      }
+      return rename(from, to);
+    });
+
+    const result = await preparePackage({
+      spec: `file:${archive}`,
+      archivePath: archive,
+      staging,
+      npm: [npm],
+      env: {
+        HOME: root,
+        PATH: process.env.PATH,
+        SystemRoot: process.env.SystemRoot,
+      },
+      node,
+      timeoutMs: 10_000,
+    });
+
+    expect(result).toMatchObject({ ok: true, releaseRoot, version: "2026.12.11" });
+    expect(denials).toBe(1);
+    expect(wait).toHaveBeenCalled();
+    expect(
+      JSON.parse(await fs.readFile(path.join(releaseRoot, "package.json"), "utf8")).version,
+    ).toBe("2026.12.11");
+  });
 });
 
 describe("package release conversion", () => {
