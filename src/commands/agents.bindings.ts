@@ -194,10 +194,18 @@ function buildChannelBinding(params: {
     });
     if (pluginAccountId?.trim()) {
       accountId = pluginAccountId.trim();
-    } else if (plugin && plugin.config.listAccountIds(params.config).length > 1) {
-      accountId = "*";
-    } else if (plugin?.meta.forceAccountBinding) {
-      accountId = resolveChannelDefaultAccountId({ plugin, cfg: params.config });
+    } else if (plugin) {
+      const accountIds = plugin.config.listAccountIds(params.config);
+      if (accountIds.length > 1) {
+        accountId = "*";
+      } else if (accountIds.length === 1 || plugin.meta.forceAccountBinding) {
+        // Bare matches store as literal "default"; write the sole/default id instead.
+        accountId = resolveChannelDefaultAccountId({
+          plugin,
+          cfg: params.config,
+          accountIds,
+        });
+      }
     }
   }
   const match: AgentRouteBinding["match"] = { channel: params.channel };
