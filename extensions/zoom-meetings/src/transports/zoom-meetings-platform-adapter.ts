@@ -65,7 +65,11 @@ export const ZOOM_MEETINGS_PLATFORM_ADAPTER = MeetingPlatformAdapter.create<
   >({
     displayName: "Zoom",
     manualActionReasonPrefix: "zoom",
-    admissionReasons: ["zoom-passcode-required", "zoom-captcha-required"],
+    admissionReasons: [
+      "zoom-passcode-required",
+      "zoom-captcha-required",
+      "zoom-cloudflare-challenge",
+    ],
     retryCaptions: true,
     unavailableMessage:
       "Open the OpenClaw browser profile, finish the Zoom sign-in, admission, or permission prompt, then retry.",

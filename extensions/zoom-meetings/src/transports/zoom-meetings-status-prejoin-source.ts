@@ -145,7 +145,12 @@ ${sources.preservedIdentity}
     );
   const captchaRequired = Boolean(firstRaw(selectors.captcha)) ||
     /complete (?:the )?captcha|security check|verify (?:that )?you(?:'re| are) (?:a )?human/i.test(pageTextLower);
-  if (identityVerified && !inCall && passcodeRequired) {
+  const cloudflareChallenge = Boolean(firstRaw(selectors.cloudflareChallenge)) ||
+    /just a moment/i.test(String(document.title || "")) ||
+    /checking your browser before accessing|enable javascript and cookies to continue/i.test(pageTextLower);
+  if (identityVerified && !inCall && cloudflareChallenge) {
+    controlManualAction = manualActionFor("zoom-cloudflare-challenge", "Complete the Cloudflare browser check in the OpenClaw browser profile, then retry joining.");
+  } else if (identityVerified && !inCall && passcodeRequired) {
     controlManualAction = manualActionFor("zoom-passcode-required", "Enter the Zoom meeting passcode in the OpenClaw browser profile, then retry joining.");
   } else if (identityVerified && !inCall && captchaRequired) {
     controlManualAction = manualActionFor("zoom-captcha-required", "Complete Zoom's security check in the OpenClaw browser profile, then retry joining.");
