@@ -1,5 +1,12 @@
+import path from "node:path";
 import { isRecord } from "@openclaw/normalization-core/record-coerce";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { resolveAgentDir } from "../../agents/agent-scope.js";
+import { upsertAuthProfile } from "../../agents/auth-profiles/profiles.js";
+import { clearRuntimeAuthProfileStoreSnapshots } from "../../agents/auth-profiles/runtime-snapshots.js";
+import { runEmbeddedAgent as runEmbeddedAgentOwner } from "../../agents/embedded-agent.js";
+import { fingerprintResolvedProviderAuth } from "../../agents/execution-auth-binding.js";
+import { resolveApiKeyForProviderCore } from "../../agents/model-auth.js";
 import * as config from "../../config/config.js";
 import * as snapshots from "../../config/runtime-snapshot.js";
 import {
@@ -7,6 +14,15 @@ import {
   loadTranscriptEvents,
 } from "../../config/sessions/session-accessor.js";
 import type { OpenClawConfig } from "../../config/types.openclaw.js";
+import { buildCatalogModel } from "../../plugin-sdk/provider-catalog.test-support.js";
+import { createNonExitingRuntime } from "../../runtime.js";
+import {
+  activateSecretsRuntimeSnapshotWithSource,
+  clearSecretsRuntimeSnapshot,
+  prepareSecretsRuntimeSnapshot,
+} from "../../secrets/runtime.js";
+import { looksLikeSecretSentinel } from "../../secrets/sentinel.js";
+import { writeSecretStoreEntry } from "../../secrets/store/secret-store.js";
 import { AsyncWorkScope, getAsyncWorkSignal } from "../../shared/async-work-scope.js";
 import { verifySetupInferenceConfig } from "../../system-agent/setup-inference-turn.js";
 import { withOpenClawTestState } from "../../test-utils/openclaw-test-state.js";
@@ -18,9 +34,12 @@ import {
 } from "./agents-onboarding.js";
 import type { GatewayRequestHandlerOptions } from "./types.js";
 
-const { sendInternalChat, waitForAgentJob } = vi.hoisted(() => ({
+const { sendInternalChat, waitForAgentJob, verifySetupInferenceConfigOwner } = vi.hoisted(() => ({
   sendInternalChat: vi.fn(),
   waitForAgentJob: vi.fn(),
+  verifySetupInferenceConfigOwner: {
+    current: null as null | ((params: never) => Promise<unknown>),
+  },
 }));
 // mock-isolation: hold the existing chat completion owner at its terminal boundary.
 vi.mock(import("../agent-turn/agent-job.js"), () => ({ waitForAgentJob }));
@@ -30,9 +49,17 @@ vi.mock(import("./chat-send-handler.js"), () => ({
 }));
 
 // mock-isolation: control inference availability without contacting a real provider.
-vi.mock(import("../../system-agent/setup-inference-turn.js"), () => ({
-  verifySetupInferenceConfig: vi.fn(),
-}));
+vi.mock(import("../../system-agent/setup-inference-turn.js"), async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import("../../system-agent/setup-inference-turn.js")>();
+  verifySetupInferenceConfigOwner.current = actual.verifySetupInferenceConfig;
+  return {
+    ...actual,
+    verifySetupInferenceConfig: vi.fn(actual.verifySetupInferenceConfig),
+  };
+});
+// mock-isolation: creation-probe SecretRef coverage resolves auth without a live model.
+vi.mock("../../agents/embedded-agent.js", () => ({ runEmbeddedAgent: vi.fn() }));
 // mock-isolation: test durable transcript publication without a running Gateway event broadcaster.
 vi.mock(import("./session-change-event.js"), () => ({ emitSessionsChanged: vi.fn() }));
 
@@ -52,12 +79,22 @@ function invocation(runtimeConfig: OpenClawConfig = cfg, locale?: string) {
 }
 beforeEach(() => {
   vi.mocked(verifySetupInferenceConfig).mockReset();
+  if (verifySetupInferenceConfigOwner.current) {
+    vi.mocked(verifySetupInferenceConfig).mockImplementation(
+      verifySetupInferenceConfigOwner.current,
+    );
+  }
+  vi.mocked(runEmbeddedAgentOwner).mockReset();
   waitForAgentJob.mockReset().mockResolvedValue({
     status: "ok",
     terminalReply: { disposition: "visible", text: "Fixture personality greeting" },
   });
 });
-afterEach(() => vi.restoreAllMocks());
+afterEach(() => {
+  clearSecretsRuntimeSnapshot();
+  clearRuntimeAuthProfileStoreSnapshots();
+  vi.restoreAllMocks();
+});
 function activeConfig() {
   vi.spyOn(snapshots, "getRuntimeConfigAppliedHash").mockReturnValue(
     snapshots.hashRuntimeConfigValue(cfg),
@@ -107,6 +144,145 @@ it("rejects failed inference and settings drift before persistence", async () =>
   await expect(
     prepareAgentOnboarding(options, "bot-stable", { name: "New agent" }),
   ).rejects.toThrow("Gateway settings changed");
+});
+it("verifies creation with a shared store-backed token SecretRef before publishing the agent", async () => {
+  await withOpenClawTestState({ label: "create-store-token-secretref" }, async (state) => {
+    const profileId = "github-copilot:github";
+    const secretRef = {
+      source: "store" as const,
+      provider: "default",
+      id: "GITHUB_COPILOT_TOKEN_CREATE_PROBE",
+    };
+    const token = "synthetic-copilot-create-probe-token";
+    const runtimeConfig: OpenClawConfig = {
+      agents: {
+        defaults: { model: `github-copilot/claude-opus-5.5@${profileId}` },
+        entries: {
+          main: { workspace: path.join(state.root, "workspace-main") },
+        },
+      },
+      auth: {
+        profiles: {
+          [profileId]: { provider: "github-copilot", mode: "token" },
+        },
+      },
+      models: {
+        providers: {
+          "github-copilot": {
+            api: "openai-completions",
+            baseUrl: "https://api.githubcopilot.com",
+            models: [buildCatalogModel("claude-opus-5.5")],
+          },
+        },
+      },
+      session: { mainKey: "home" },
+      plugins: { enabled: false },
+    };
+    const mainDir = resolveAgentDir(runtimeConfig, "main");
+    upsertAuthProfile({
+      agentDir: mainDir,
+      profileId,
+      credential: { type: "token", provider: "github-copilot", tokenRef: secretRef },
+    });
+    await writeSecretStoreEntry({
+      scope: { kind: "team" },
+      name: secretRef.id,
+      value: token,
+      kind: "secret",
+      allowedHosts: ["api.githubcopilot.com"],
+      updatedBy: "test",
+    });
+    activateSecretsRuntimeSnapshotWithSource(
+      await prepareSecretsRuntimeSnapshot({
+        config: runtimeConfig,
+        env: process.env,
+        includeConfigRefs: false,
+        manifestRegistry: { plugins: [] },
+        loadablePluginOrigins: new Map(),
+      }),
+      runtimeConfig,
+    );
+    expect(resolveAgentDir(runtimeConfig, "bot-create").includes("bot-create")).toBe(true);
+    expect(runtimeConfig.agents?.entries).not.toHaveProperty("bot-create");
+
+    vi.mocked(runEmbeddedAgentOwner).mockImplementation(async (params) => {
+      const { loadAuthProfileStoreForRuntimeAsync } =
+        await import("../../agents/auth-profiles/store-runtime.js");
+      const store = await loadAuthProfileStoreForRuntimeAsync(params.agentDir, {
+        readOnly: true,
+        allowKeychainPrompt: false,
+        config: params.config,
+        profileId,
+      });
+      expect(store.profiles[profileId]).toMatchObject({
+        type: "token",
+        provider: "github-copilot",
+        tokenRef: secretRef,
+      });
+      const auth = await resolveApiKeyForProviderCore({
+        cfg: params.config,
+        provider: "github-copilot",
+        modelId: "claude-opus-5.5",
+        modelApi: "openai-completions",
+        agentDir: params.agentDir,
+        store,
+        profileId,
+        allowAuthProfileFallback: false,
+        secretSentinels: true,
+      });
+      expect(looksLikeSecretSentinel(auth.apiKey ?? "")).toBe(true);
+      params.onSuccessfulAuthBinding?.({
+        agentHarnessId: "openclaw",
+        modelId: "claude-opus-5.5",
+        modelApi: "openai-completions",
+        authFingerprint: fingerprintResolvedProviderAuth(auth),
+        authProfileId: profileId,
+      });
+      return {
+        meta: {
+          durationMs: 1,
+          finalAssistantVisibleText: "OK",
+          executionTrace: {
+            winnerProvider: "github-copilot",
+            winnerModel: "claude-opus-5.5",
+          },
+        },
+      };
+    });
+
+    const appliedHash = snapshots.hashRuntimeConfigValue(runtimeConfig);
+    vi.spyOn(snapshots, "getRuntimeConfigAppliedHash").mockReturnValue(appliedHash);
+    vi.spyOn(config, "readConfigFileSnapshot").mockResolvedValue({
+      exists: true,
+      valid: true,
+      sourceConfig: runtimeConfig,
+      config: runtimeConfig,
+      runtimeConfig,
+      hash: "source-hash",
+    } as Awaited<ReturnType<typeof config.readConfigFileSnapshot>>);
+
+    const options = invocation(runtimeConfig);
+    options.context.getRuntimeConfig = () => runtimeConfig;
+    // Force the real inference owner so this regression exercises credential handoff.
+    vi.mocked(verifySetupInferenceConfig).mockImplementation(async (params) =>
+      (verifySetupInferenceConfigOwner.current as typeof verifySetupInferenceConfig)({
+        ...params,
+        runtime: createNonExitingRuntime(),
+      }),
+    );
+
+    const prepared = await prepareAgentOnboarding(options, "bot-create", {
+      name: "SecretRef agent",
+      onboarding: true,
+    });
+    expect(prepared.expectedConfigHash).toBe("source-hash");
+    expect(runtimeConfig.agents?.entries).not.toHaveProperty("bot-create");
+    expect(vi.mocked(runEmbeddedAgentOwner)).toHaveBeenCalledOnce();
+    expect(vi.mocked(runEmbeddedAgentOwner).mock.calls[0]?.[0]).toMatchObject({
+      agentId: "bot-create",
+      agentDir: resolveAgentDir(runtimeConfig, "bot-create"),
+    });
+  });
 });
 it("persists the ordinary greeting before a detached model turn", async () => {
   await withOpenClawTestState({ label: "created-agent-onboarding" }, async () => {
