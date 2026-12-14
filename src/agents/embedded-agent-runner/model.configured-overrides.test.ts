@@ -117,7 +117,6 @@ function resolveChatGPTRow(options: { configured: boolean }) {
     discoveredModel,
     providerConfig: {
       ...chatgptRoute,
-      auth: "oauth",
       models: options.configured
         ? [
             {
@@ -137,7 +136,7 @@ function resolveChatGPTRow(options: { configured: boolean }) {
     providerMetadataOwners: {
       ...providerMetadataOwners,
       providerEndpoints: [
-        ...providerMetadataOwners.providerEndpoints,
+        ...(providerMetadataOwners.providerEndpoints ?? []),
         {
           endpointClass: "openai-public",
           hosts: ["api.openai.com"],

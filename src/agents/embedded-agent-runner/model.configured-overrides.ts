@@ -548,6 +548,16 @@ export function applyConfiguredProviderOverrides(params: {
       hasCatalogOwnedModel = true;
     }
   }
+  // Output-limit selection can point at the static manifest route. When that
+  // route is not the resolved route, the on-route discovered model owns compat.
+  if (
+    discoveredModel &&
+    catalogModel &&
+    modelTransportRoutesMatch(discoveredModel, resolvedTransport) &&
+    !modelTransportRoutesMatch(catalogModel, resolvedTransport)
+  ) {
+    catalogModel = discoveredModel;
+  }
   const catalogRoute = {
     api: catalogModel?.api ?? configuredStaticCatalogModel?.api,
     baseUrl: catalogModel?.baseUrl ?? configuredStaticCatalogModel?.baseUrl,
