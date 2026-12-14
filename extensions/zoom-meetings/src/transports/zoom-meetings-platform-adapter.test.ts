@@ -52,7 +52,11 @@ function pageControl(label: string, toggledLabel?: string) {
 
 type Control = ReturnType<typeof pageControl>;
 type ControlName = "camera" | "challenge" | "devicePrompt" | "join" | "leave" | "microphone";
-type Controls = Partial<Record<ControlName, Control>> & { bodyText?: string; kind?: string };
+type Controls = Partial<Record<ControlName, Control>> & {
+  bodyText?: string;
+  kind?: string;
+  title?: string;
+};
 function statusDocument(params: Controls) {
   const { camera, challenge, devicePrompt, join, leave, microphone, kind } = params;
   const controls = [camera, challenge, devicePrompt, join, leave, microphone].filter(
@@ -65,10 +69,11 @@ function statusDocument(params: Controls) {
     [/preview-audio-control-button|(?:un)?mute my microphone/, microphone],
     [/password|passcode/, kind === "passcode" ? challenge : undefined],
     [/recaptcha|captcha|data-sitekey/, kind === "captcha" ? challenge : undefined],
+    [/#challenge-running|cf-browser-verification|challenges\.cloudflare/, kind === "cloudflare" ? challenge : undefined],
   ];
   return {
     body: { textContent: params.bodyText ?? "" },
-    title: "Zoom",
+    title: params.title ?? "Zoom",
     querySelector: (selector: string) => rules.find(([pattern]) => pattern.test(selector))?.[1],
     querySelectorAll: (selector: string) =>
       selector === "button" || selector.includes('[role="button"]') ? controls : [],
@@ -185,6 +190,24 @@ it.each([
     document: statusDocument({ bodyText, challenge, join, kind }),
   });
   expect(result).toMatchObject({ clickedJoin: false, manualAction: { reason } });
+  expect(join.click).not.toHaveBeenCalled();
+});
+
+it("reports a Cloudflare interstitial as a manual action before join", async () => {
+  const join = pageControl("Join");
+  const result = await runStatusFixture({
+    document: statusDocument({
+      bodyText: "Checking your browser before accessing zoom.us",
+      join,
+      kind: "cloudflare",
+      title: "Just a moment...",
+    }),
+  });
+  expect(result).toMatchObject({
+    clickedJoin: false,
+    manualAction: { reason: "zoom-cloudflare-challenge" },
+    title: "Just a moment...",
+  });
   expect(join.click).not.toHaveBeenCalled();
 });
 
