@@ -7,6 +7,9 @@ import {
 import { describe, expect, it, vi } from "vitest";
 import { createFileOps } from "../../../../packages/agent-core/src/harness/compaction/file-operations.js";
 import type { AgentMessage } from "../../../../packages/agent-core/src/types.js";
+import { convertMessages } from "../../../../packages/ai/src/openai-completions-messages.js";
+import { makeProviderModel } from "../../../../packages/ai/src/providers/provider-model.test-support.js";
+import { resolveOpenAICompletionsCompat } from "../../../../packages/ai/src/transports/openai-completions-compat.js";
 import { estimateMessageTokenPressure } from "../context-token-pressure.js";
 import type { SessionEntry } from "../session-manager-types.js";
 import {
@@ -548,6 +551,138 @@ describe("checkpoint compaction", () => {
     expect(estimate).toBeLessThanOrEqual(window - outputReserve);
     expect(sent.at(-2)).toMatchObject({ role: "user", content: expect.stringMatching(/^Ask 11:/) });
     expect(result.details).toMatchObject({ qualityDegraded: true });
+  });
+
+  it("repairs toolCall↔toolResult pairing before Chat Completions when a delivery mirror sits between them", async () => {
+    const callId = "call_1";
+    const pathEntries = [
+      {
+        type: "message",
+        id: "e0",
+        parentId: null,
+        timestamp: "2026-01-01T00:00:00.000Z",
+        message: { role: "user", content: "run ls", timestamp: 1 },
+      },
+      {
+        type: "message",
+        id: "e1",
+        parentId: "e0",
+        timestamp: "2026-01-01T00:00:01.000Z",
+        message: {
+          role: "assistant",
+          content: [
+            { type: "thinking", thinking: "need exec" },
+            { type: "toolCall", id: callId, name: "exec", arguments: { cmd: "ls" } },
+          ],
+          api: "openai-completions",
+          provider: "deepseek",
+          model: "deepseek-flash",
+          usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0 },
+          stopReason: "toolUse",
+          timestamp: 2,
+        },
+      },
+      {
+        type: "message",
+        id: "e2",
+        parentId: "e1",
+        timestamp: "2026-01-01T00:00:02.000Z",
+        message: {
+          role: "assistant",
+          content: [{ type: "text", text: "Working on it…" }],
+          openclawDelivery: { mediaUrls: [] },
+          api: "openai-completions",
+          provider: "openclaw",
+          model: "delivery-mirror",
+          usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0 },
+          stopReason: "stop",
+          timestamp: 3,
+        },
+      },
+      {
+        type: "custom_message",
+        id: "e3",
+        parentId: "e2",
+        timestamp: "2026-01-01T00:00:03.000Z",
+        customType: "openclaw.nested-tool.v1",
+        content: [{ type: "text", text: "nested" }],
+        display: false,
+        excludeFromContext: true,
+      },
+      {
+        type: "message",
+        id: "e4",
+        parentId: "e3",
+        timestamp: "2026-01-01T00:00:04.000Z",
+        message: {
+          role: "toolResult",
+          toolCallId: callId,
+          toolName: "exec",
+          content: [{ type: "text", text: "ok" }],
+          isError: false,
+          timestamp: 4,
+        },
+      },
+    ] as SessionEntry[];
+    const storedOrder = pathEntries.map((entry) => entry.id);
+    let sent: AgentMessage[] = [];
+    const streamFn: StreamFn = (model, context) => {
+      sent = context.messages as AgentMessage[];
+      const stream = createAssistantMessageEventStream();
+      const message = {
+        role: "assistant",
+        content: [{ type: "text", text: checkpointText() }],
+        api: model.api,
+        provider: model.provider,
+        model: model.id,
+        usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0 },
+        stopReason: "stop",
+        timestamp: 1,
+      } as AssistantMessage;
+      stream.push({ type: "done", reason: "stop", message });
+      stream.end(message);
+      return stream;
+    };
+    const model = makeProviderModel("openai-completions", "deepseek", "deepseek-flash", {
+      reasoning: false,
+      maxTokens: 4_096,
+    });
+    const cold = createColdCheckpointRequest({
+      pathEntries,
+      model: model as Model,
+      streamFn,
+      convertToLlm: (messages) => messages as never,
+      systemPrompt: "",
+      options: {},
+      promptTokens: 100_000,
+    });
+
+    await run({ cold });
+
+    expect(pathEntries.map((entry) => entry.id)).toEqual(storedOrder);
+    const history = sent.slice(0, -1);
+    expect(history.map((message) => message.role)).toEqual([
+      "user",
+      "assistant",
+      "toolResult",
+      "assistant",
+    ]);
+    expect(history[2]).toMatchObject({ role: "toolResult", toolCallId: callId, content: [{ text: "ok" }] });
+    const wire = convertMessages(
+      model,
+      { messages: history as never },
+      resolveOpenAICompletionsCompat(model),
+    );
+    const roles = wire.map((message) => {
+      if (message.role === "assistant") {
+        return "tool_calls" in message && message.tool_calls ? "assistant(tool_calls)" : "assistant";
+      }
+      if (message.role === "tool") {
+        return `tool(${message.tool_call_id})`;
+      }
+      return message.role;
+    });
+    expect(roles).toEqual(["user", "assistant(tool_calls)", `tool(${callId})`, "assistant"]);
   });
 
   it("sends earlier images to the cold request as text stubs", async () => {
