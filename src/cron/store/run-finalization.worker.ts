@@ -11,6 +11,7 @@ import {
 import { selectCronRunHistoryPage } from "../run-history.js";
 import { compareCronJobWithScript, MAX_COMPARED_RUNS } from "../script-offer.js";
 import {
+  computeCronAdmissionBusyRetryDelayMs,
   CRON_ADMISSION_DEFERRED_RECEIPT_ERROR,
   isDeferredCronAdmission,
 } from "../service/admission-deferred.js";
@@ -134,7 +135,7 @@ export function finalizeCronRunsInWorker(
                   const previous = currentJob.state.admissionDeferred;
                   const attempts = (previous?.attempts ?? 0) + 1;
                   const backoffDeadline =
-                    completed.endedAt + Math.min(300_000, 30_000 * 2 ** Math.min(attempts - 1, 4));
+                    completed.endedAt + computeCronAdmissionBusyRetryDelayMs(attempts);
                   const windowOpening =
                     currentJob.schedule.kind === "at" &&
                     completed.admissionDeferredReason === "active-hours"
