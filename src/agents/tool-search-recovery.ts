@@ -51,6 +51,28 @@ function scoreUnknownToolSuggestion(
 export type ToolLookupErrorOptions = UnknownToolErrorOptions &
   Pick<ToolSearchToolContext, "codeModeSkills">;
 
+function listCatalogEntryActionNames(parameters: unknown): readonly string[] {
+  if (!isRecord(parameters)) {
+    return [];
+  }
+  const properties = asOptionalObjectRecord(parameters.properties);
+  const action = properties ? asOptionalObjectRecord(properties.action) : undefined;
+  if (!action || !Array.isArray(action.enum)) {
+    return [];
+  }
+  return action.enum.filter((value): value is string => typeof value === "string");
+}
+
+function findScopedActionOwner(
+  needle: string,
+  entries: readonly ToolSearchCatalogEntry[],
+): ToolSearchCatalogEntry | undefined {
+  const owners = entries.filter((entry) =>
+    listCatalogEntryActionNames(entry.parameters).includes(needle),
+  );
+  return owners.length === 1 ? owners[0] : undefined;
+}
+
 export function formatUnknownToolIdError(
   needle: string,
   entries: readonly ToolSearchCatalogEntry[],
@@ -91,10 +113,14 @@ export function formatUnknownToolIdError(
     options.recoverySurface === "catalog"
       ? "Use catalog.search to find a callable tool handle, then call the handle or use its describe method."
       : "Use tool_search to find a tool, then dispatch_action with the exact id or name.";
+  const actionOwner = findScopedActionOwner(needle, entries);
+  const actionHint = actionOwner
+    ? ` It is an action of ${actionOwner.name}; call {"action":${JSON.stringify(needle)}} on ${actionOwner.name}.`
+    : "";
   if (suggestions.length === 0) {
-    return `Unknown tool id: ${needle}. ${recoveryText}`;
+    return `Unknown tool id: ${needle}.${actionHint} ${recoveryText}`;
   }
-  return `Unknown tool id: ${needle}. Did you mean: ${suggestions.join(", ")}? ${recoveryText}`;
+  return `Unknown tool id: ${needle}.${actionHint} Did you mean: ${suggestions.join(", ")}? ${recoveryText}`;
 }
 
 const MAX_INPUT_ERROR_DETAILS = 5;
