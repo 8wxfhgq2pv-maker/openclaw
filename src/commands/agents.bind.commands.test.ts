@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ChannelPlugin } from "../channels/plugins/types.public.js";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
+import { resolveAgentRoute } from "../routing/resolve-route.js";
 import { defaultRuntime } from "../runtime.js";
 import {
   loadFreshAgentsBindCommandModuleForTest,
@@ -21,18 +22,34 @@ vi.mock("../channels/plugins/index.js", () => ({ getLoadedChannelPlugin: () => u
 type BindingPlugin = Pick<ChannelPlugin, "id" | "meta" | "capabilities" | "config"> & {
   setupContract?: Pick<NonNullable<ChannelPlugin["setupContract"]>, "resolveBindingAccountId">;
 };
+// mock-isolation: Drive sole/multi-account bind inference with synthetic channel inventories.
 vi.mock("../channels/plugins/bundled.js", () => ({
   getBundledChannelSetupPlugin: (channel: string): BindingPlugin | undefined => {
     const id = channel.trim().toLowerCase();
     if (!["telegram", "signal", "whatsapp"].includes(id)) {
       return undefined;
     }
+    const listConfiguredAccountIds = (cfg: OpenClawConfig) => {
+      const accounts = (
+        cfg.channels as Record<string, { accounts?: Record<string, unknown> }> | undefined
+      )?.[id]?.accounts;
+      return accounts ? Object.keys(accounts) : [];
+    };
     return {
       id,
       meta: { id, label: id, selectionLabel: id, docsPath: `/channels/${id}`, blurb: "Fixture" },
       capabilities: { chatTypes: ["direct"] },
       config: {
-        listAccountIds: () => (id === "whatsapp" ? ["default", "biz"] : []),
+        listAccountIds: (cfg) =>
+          id === "whatsapp" ? ["default", "biz"] : listConfiguredAccountIds(cfg),
+        defaultAccountId: (cfg) => {
+          const channelCfg = (
+            cfg.channels as Record<string, { defaultAccount?: string }> | undefined
+          )?.[id];
+          return (
+            channelCfg?.defaultAccount?.trim() || listConfiguredAccountIds(cfg)[0] || "default"
+          );
+        },
         resolveAccount: () => ({}),
       },
       ...(id === "signal"
@@ -101,6 +118,45 @@ describe("agents bind/unbind commands", () => {
     await update("unbind", { bind: ["telegram:work"] });
     expect(writeConfigFileMock).toHaveBeenLastCalledWith({ ...config, bindings: undefined });
     expect(runtime.exit).not.toHaveBeenCalled();
+  });
+
+  it("binds and routes the sole named channel default without an explicit account selector (gh-222539)", async () => {
+    const agents = {
+      ownership: "explicit" as const,
+      defaults: { systemAgent: { agentId: "main" } },
+      entries: { main: {}, support: {} },
+    };
+    const config: OpenClawConfig = {
+      agents,
+      channels: {
+        telegram: {
+          enabled: true,
+          defaultAccount: "work",
+          accounts: { work: { enabled: true, name: "Work" } },
+        },
+      },
+    };
+    setConfig(config);
+
+    await update("bind", { agent: "support", bind: ["telegram"] });
+    const bound = {
+      ...config,
+      bindings: [route("telegram", "work", "support")],
+    };
+    expect(writeConfigFileMock).toHaveBeenLastCalledWith(bound);
+    expect(
+      resolveAgentRoute({
+        cfg: bound,
+        channel: "telegram",
+        accountId: "work",
+        peer: { kind: "direct", id: "1234" },
+        defaultAgentId: "main",
+      }),
+    ).toMatchObject({ agentId: "support", matchedBy: "binding.account" });
+
+    setConfig(bound);
+    await update("unbind", { agent: "support", bind: ["telegram"] });
+    expect(writeConfigFileMock).toHaveBeenLastCalledWith({ ...config, bindings: undefined });
   });
 
   it("matches channel case-insensitively for bind conflicts and unbind removal (gh-184636)", async () => {
