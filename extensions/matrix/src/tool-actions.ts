@@ -260,6 +260,12 @@ export async function handleMatrixAction(
       message: "limit must be a positive integer.",
     });
     const roomId = readRoomId(params);
+    const pageToken = readStringParam(params, "pageToken");
+    if (pageToken) {
+      throw new Error(
+        "Matrix read does not support pageToken; pass the previous nextBatch as before for older messages.",
+      );
+    }
     const before = readStringParam(params, "before");
     const after = readStringParam(params, "after");
     const threadId = readStringParam(params, "threadId");
