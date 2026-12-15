@@ -29,13 +29,48 @@ Advantages:
     on the next startup. See [Apply changes and inspect](/plugins/manage-plugins#apply-changes-and-inspect).
 
   </Step>
-  <Step title="Run a SearXNG instance">
+  <Step title="Run SearXNG with JSON enabled">
+    OpenClaw sends `format=json`. A default SearXNG container enables the HTML
+    format. The JSON request returns HTTP 403.
+
+    Write `./searxng/settings.yml` before you start the container. The file
+    sets a random `secret_key` and lists `html` and `json` in
+    [`search.formats`](https://docs.searxng.org/admin/settings/settings_search.html).
+    Mount the directory at `/etc/searxng`. The mount keeps `settings.yml` when
+    you recreate the container.
+
     ```bash
-    docker run -d -p 8888:8080 searxng/searxng
+    mkdir -p ./searxng
+    secret="$(head -c 24 /dev/urandom | base64 | tr -dc 'A-Za-z0-9')"
+    cat > ./searxng/settings.yml <<EOF
+    use_default_settings: true
+    server:
+      secret_key: "${secret}"
+    search:
+      formats:
+        - html
+        - json
+    EOF
+    docker run -d --name searxng \
+      -p 8888:8080 \
+      -v "./searxng:/etc/searxng" \
+      searxng/searxng
     ```
 
-    Or use any existing SearXNG deployment you have access to. See the
-    [SearXNG documentation](https://docs.searxng.org/) for production setup.
+    Before you configure OpenClaw, run this command. Continue when the body is
+    JSON and includes a `results` array.
+
+    ```bash
+    curl -fsS 'http://127.0.0.1:8888/search?q=openclaw&format=json'
+    ```
+
+    HTTP 403 means `search.formats` omits `json`. If the connection is refused,
+    run the command again after the container is up.
+
+    For an instance you already run, set `search.formats` to the `html` and
+    `json` list above. Restart that instance. For a production container, see
+    the
+    [SearXNG container guide](https://docs.searxng.org/admin/installation-docker.html).
 
   </Step>
   <Step title="Configure">
@@ -124,7 +159,7 @@ and `language` as per-call overrides.
 - **JSON API** -- uses SearXNG's native `format=json` endpoint, not HTML scraping
 - **Image result URLs** -- image-category results include `img_src` when SearXNG
   returns a direct image URL
-- **No API key** -- works with any SearXNG instance out of the box
+- **No API key** -- `search.formats` must include `json`
 - **Base URL validation** -- `baseUrl` must be a valid `http://` or `https://`
   URL
 - **Network guard** -- `http://` base URLs must target a trusted private or
@@ -147,11 +182,6 @@ and `language` as per-call overrides.
 - **Result caching** -- identical queries (same query, count, categories,
   language, and base URL) are cached in-process for a short TTL
 - **Version requirement** -- the plugin declares `minHostVersion: >=2026.6.9`
-
-<Tip>
-  For SearXNG JSON API to work, make sure your SearXNG instance has the `json`
-  format enabled in its `settings.yml` under `search.formats`.
-</Tip>
 
 ## Related
 
