@@ -95,9 +95,11 @@ Compaction replaces older history with one checkpoint that has fixed sections, a
 - `notifyUser`: when `true`, sends brief notices when compaction starts and completes, and when a pre-compaction memory flush is exhausted so the reply continues in a degraded state. Default: `false`. A degraded-checkpoint warning is always shown, regardless of this setting.
 - `memoryFlush`: silent agentic turn before compaction to store durable memories. It uses the active session model and its normal fallback chain. `enabled` defaults to `true`; `softThresholdTokens` (default `4000`) runs the flush when context is that many tokens from the compaction threshold; `forceFlushTranscriptBytes` (default `"2mb"`, `0` disables) forces it when the model-visible history reaches that size even if token counters are stale. File-arm providers require writable workspace access; tools-arm providers do not.
 
-Custom summary construction belongs to a [context engine](/concepts/context-engine). Use
-`before_prompt_build` when post-compaction context must be injected into later
-model prompts.
+Custom summary construction belongs to a [context engine](/concepts/context-engine).
+Compaction does not re-inject `AGENTS.md` sections. Per-agent instructions come from
+[workspace bootstrap injection](/gateway/config-agents/workspace-and-bootstrap#agents.defaults.contextinjection).
+See [Workspace instructions after compaction](/concepts/compaction#workspace-instructions-after-compaction).
+A plugin can add other prompt context with `before_prompt_build`.
 
 ## `agents.defaults.contextPruning`
 

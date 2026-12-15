@@ -4,6 +4,7 @@ read_when:
   - You want to understand auto-compaction and /compact
   - You are debugging long sessions hitting context limits
   - You saw a degraded compaction warning
+  - You want workspace instructions to remain available after compaction
 title: "Compaction"
 ---
 
@@ -136,11 +137,37 @@ Before compaction, OpenClaw can run a silent turn that saves durable context to 
 
 [Session pruning](/concepts/session-pruning) is a lighter complement that trims tool output without summarizing.
 
+## Workspace instructions after compaction
+
+Compaction replaces older conversation history with one checkpoint. It does not copy named sections of `AGENTS.md` back into that history.
+
+`agents.defaults.compaction.postCompactionSections` and `contextLimits.postCompactionMaxChars` are retired. The per-agent character cap is retired with them, and a per-agent `compaction` block is retired as a whole. Those settings used to re-inject selected `AGENTS.md` sections after compaction. Run `openclaw doctor --fix` to remove leftover keys. The character-cap finding says compaction no longer re-injects `AGENTS.md` excerpts. The section-list finding is grouped with the other retired compaction settings. It says compaction now writes one checkpoint with the session model.
+
+Per-agent instructions now come from workspace bootstrap injection. On the embedded runtime, `agents.defaults.contextInjection` defaults to `"always"`. Set `agents.entries.<id>.contextInjection` when one agent needs a different mode. See [Workspace and bootstrap](/gateway/config-agents/workspace-and-bootstrap#agents.defaults.contextinjection).
+
+Injection still depends on the run:
+
+- `"continuation-skip"` can omit bootstrap files on an eligible later turn after a turn that already delivered them. Post-compaction retries still resolve context normally. `"never"` disables injection, including compaction-recovery turns.
+- `bootstrapMaxChars` (default `20000`) and `bootstrapTotalMaxChars` (default `60000`) limit how much file text is injected. Per-agent values override the defaults.
+- A sub-agent session injects `AGENTS.md` and leaves out the other bootstrap files.
+- `contextInjection` does not control CLI-backed prompt preparation.
+- On the native Codex harness, Codex loads the execution folder's `AGENTS.md` through project-doc discovery. OpenClaw does not inject that file again. See [Workspace bootstrap injection](/concepts/system-prompt#workspace-bootstrap-injection).
+
+If `AGENTS.md` exceeds the bootstrap budget, the model receives the start and the end of the file, plus a bounded policy digest when available. Other middle text is omitted. The shortened copy comes from bootstrap truncation.
+
+The checkpoint **Constraints** section records rules stated in the conversation. It is not a copy of `AGENTS.md`.
+
+Check the latest run with `/context list` or `/context detail`. Each workspace file shows its raw size, injected size, and whether it was truncated. A missing file is marked missing. `openclaw doctor` reports the same truncation against the configured budget.
+
+`AGENTS.md` guides the model. It does not block a tool call. Enforce a hard limit with [tool permissions](/gateway/security/tool-permissions), exec approvals, sandboxing, or scoped credentials.
+
 ## Troubleshooting
 
 **Compacting too often?** The model's context window may be small, or tool outputs may be large. Try [session pruning](/concepts/session-pruning).
 
 **Context feels stale after compaction?** Use `/compact Focus on <topic>` to guide the checkpoint, or keep the [memory flush](/concepts/memory) on so notes survive.
+
+**Workspace rules missing after compaction?** The checkpoint does not reload `AGENTS.md`. Check injection with `/context list`. See [Workspace instructions after compaction](#workspace-instructions-after-compaction).
 
 **Need a clean slate?** `/new` starts a fresh session without compacting.
 

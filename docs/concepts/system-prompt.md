@@ -209,6 +209,8 @@ To sound less generic, start with [SOUL.md Personality Guide](/concepts/soul).
 
 To inspect how much each injected file contributes (raw vs injected, truncation, tool schema overhead), use `/context list` or `/context detail`. See [Context](/concepts/context).
 
+Compaction does not re-inject `AGENTS.md` sections into the conversation. `postCompactionSections` and `contextLimits.postCompactionMaxChars` are retired. Later embedded turns still receive workspace bootstrap files under the mode and file budgets above. See [Workspace instructions after compaction](/concepts/compaction#workspace-instructions-after-compaction).
+
 ## Time handling
 
 The **Temporal Context** section carries the user-local calendar date and time zone in the current-turn runtime context, outside the system prompt. It refreshes each turn without rewriting earlier messages. Day rollover therefore leaves the complete system prompt and prior conversation bytes unchanged, preserving prefix-cache reuse on local and hosted providers. Raw model probes omit OpenClaw runtime context.
@@ -262,7 +264,7 @@ This keeps the base prompt small while still enabling targeted skill usage. Sizi
 | Global    | `skills.limits.maxSkillsPromptChars`                 | `agents.defaults.contextLimits.*`  |
 | Per-agent | `agents.entries.*.skillsLimits.maxSkillsPromptChars` | `agents.entries.*.contextLimits.*` |
 
-The runtime excerpt budget covers `memory_get`, live tool results, and post-compaction `AGENTS.md` refreshes.
+The runtime excerpt budget covers `memory_get`. Live tool results use a separate cap taken from the model context window. See [Context limits](/gateway/config-agents/workspace-and-bootstrap#agents.defaults.contextlimits).
 
 ## Documentation
 

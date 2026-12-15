@@ -30,7 +30,7 @@ including bounded tool output, instructions, and output headroom. An older
 summary cannot override that budget. If visible branch history cannot fit,
 summarization reports a failure instead of claiming there was no content.
 
-Plugins can add prompt context after compaction through `before_prompt_build`.
+Plugins can add other prompt context after compaction through `before_prompt_build`. That hook does not restore workspace instructions. See [Workspace instructions after compaction](/concepts/compaction#workspace-instructions-after-compaction).
 
 <a id="summary-input-and-tool-pairing" />
 
