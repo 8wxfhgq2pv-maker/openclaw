@@ -192,6 +192,30 @@ describe("Telegram preview, presentation, and progress delivery through HTTP", (
     }
   });
 
+  it("shows the progress status label when answer activity arrives before tools", async () => {
+    const answer = "Hi";
+    const finalText = "The requested answer is ready.";
+    await runTurn(
+      async (options) => {
+        await options?.onPartialReply?.({ text: answer });
+        expect(visibleMessages.size).toBe(0);
+        await vi.advanceTimersByTimeAsync(1_500);
+        await http.waitForContaining("<b>Working</b>", "sendMessage");
+        expect([...visibleMessages.values()]).toEqual(["<b>Working</b>"]);
+        expect([...visibleMessages.values()].join("\n")).not.toContain(answer);
+      },
+      {
+        mode: "progress",
+        telegramCfg: {
+          streaming: { mode: "progress", progress: { label: "Working" } },
+        },
+        finalReply: { text: finalText },
+      },
+    );
+    expect(http.texts()).toEqual([finalText]);
+    expect(calls.some((call) => call.method === "deleteMessage")).toBe(true);
+  });
+
   it.each([
     { hook: "reply_payload_sending", mode: "partial" },
     { hook: "message_sending", mode: "progress" },

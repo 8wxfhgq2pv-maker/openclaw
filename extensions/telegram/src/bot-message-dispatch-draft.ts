@@ -335,13 +335,18 @@ export async function ingestDraftLaneSegments(
     if (!stream) {
       return;
     }
+    if (turn.streamMode === "progress") {
+      if (update.text) {
+        await turn.progressCompositor.noteActivity();
+      }
+      return;
+    }
     const rotationPending =
-      turn.streamMode !== "progress" &&
-      (turn.activeAnswerDraftIsToolProgressOnly ||
-        turn.answerLane.finalized ||
-        (turn.rotateAnswerLaneWhenQueuedBlocksSettle &&
-          turn.queuedAnswerBlockRotations.length === 0 &&
-          turn.answerLane.hasStreamedMessage));
+      turn.activeAnswerDraftIsToolProgressOnly ||
+      turn.answerLane.finalized ||
+      (turn.rotateAnswerLaneWhenQueuedBlocksSettle &&
+        turn.queuedAnswerBlockRotations.length === 0 &&
+        turn.answerLane.hasStreamedMessage);
     if (rotationPending) {
       const text = update.text;
       if (!text) {
