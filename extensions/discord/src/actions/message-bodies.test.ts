@@ -323,6 +323,18 @@ describe("Discord action message bodies", () => {
     expectPost({ embeds });
   });
 
+  it("ignores legacy embeds when Components v2 are present", async () => {
+    const components = { blocks: [{ type: "text", text: "Hello" }] };
+    await send(undefined, { components });
+    const { nonce: _controlNonce, ...control } = writes()[0]?.body ?? {};
+    requests = [];
+    await send(undefined, { components, embeds: [{ title: "Legacy" }] });
+    expect(writes()).toHaveLength(1);
+    const { nonce: _mixedNonce, ...mixed } = writes()[0]?.body ?? {};
+    expect(mixed).toEqual(control);
+    expect(mixed).not.toHaveProperty("embeds");
+  });
+
   it("delivers presentation text without a separate message body", async () => {
     await send(undefined, {
       presentation: { blocks: [{ type: "context", text: "Summary" }] },
