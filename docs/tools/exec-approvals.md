@@ -909,6 +909,7 @@ Discord and Slack need explicit enablement; Telegram treats unset as `"auto"`.
 | Signal      | Route prompts with `approvals.exec` and `approvals.plugin`                                  |
 
 - Telegram defaults to approver DMs (`target: "dm"`); `channel` or `both` also posts in the origin chat/topic, preserving forum topics for the prompt and follow-up.
+- When the Telegram native client already delivers a prompt to a chat, OpenClaw skips forwarding that prompt to the same chat. This includes turns that started on another channel.
 - Discord, Telegram, and Slack approvers are explicit (`execApprovals.approvers`) or inferred from `commands.ownerAllowFrom`; only resolved approvers can decide.
 - Slack plugin approvals use Slack's native client when the request comes from Slack and plugin approvers resolve from `allowFrom` and account default routing; `approvals.plugin` can route them even with Slack exec approvals disabled. Native buttons keep the id kind, so `plugin:` ids resolve directly.
 - Google Chat cards handle exec and plugin approvals from spaces or threads when stable `users/<id>` approvers resolve. Buttons carry only opaque tokens, the `/approve` text fallback stays, and reactions are not used.

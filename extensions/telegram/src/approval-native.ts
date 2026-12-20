@@ -11,6 +11,7 @@ import type {
   SystemAgentApprovalRequest,
 } from "openclaw/plugin-sdk/approval-runtime";
 import type { ChannelApprovalCapability } from "openclaw/plugin-sdk/channel-contract";
+import { normalizeMessageChannel } from "openclaw/plugin-sdk/routing";
 import {
   normalizeLowercaseStringOrEmpty,
   normalizeOptionalString,
@@ -148,35 +149,95 @@ function describeTelegramApprovalSetup(
   return `Approve it from the ${surface} for now. Telegram supports native ${approvalKind} approvals for this account. Configure \`${prefix}.execApprovals.approvers\` or \`commands.ownerAllowFrom\`; leave \`${prefix}.execApprovals.enabled\` unset/\`auto\` or set it to \`true\`.`;
 }
 
-export const telegramApprovalCapability: ChannelApprovalCapability = {
-  ...createApproverRestrictedNativeApprovalCapabilityAsync({
-    channel: "telegram",
-    channelLabel: "Telegram",
-    describeExecApprovalSetup: (params) => describeTelegramApprovalSetup(params, "exec"),
-    describePluginApprovalSetup: (params) => describeTelegramApprovalSetup(params, "plugin"),
-    listAccountIds: listTelegramAccountIds,
-    hasApprovers: ({ cfg, accountId }) =>
-      getTelegramExecApprovalApprovers({ cfg, accountId }).length > 0,
-    isExecAuthorizedSender: isTelegramExecApprovalAuthorizedSender,
-    isPluginAuthorizedSender: isTelegramExecApprovalApprover,
-    isNativeDeliveryEnabled: async (params) => isTelegramExecApprovalClientEnabled(params),
-    resolveNativeDeliveryMode: resolveTelegramExecApprovalTarget,
-    requireMatchingTurnSourceChannel: true,
-    resolveSuppressionAccountId: ({ target, request }) =>
-      normalizeOptionalString(target.accountId) ??
-      normalizeOptionalString(request.request.turnSourceAccountId),
-    resolveOriginTarget: resolveTelegramOriginTarget,
-    resolveApproverDmTargets: resolveTelegramApproverDmTargets,
-    notifyOriginWhenDmOnly: true,
-    nativeRuntimeAsync: createLazyChannelApprovalNativeRuntimeAdapterAsync({
-      capabilityBoundary: true,
-      eventKinds: ["exec", "plugin", "system-agent"],
-      isConfigured: isTelegramExecApprovalClientEnabled,
-      shouldHandle: shouldHandleTelegramExecApprovalRequest,
-      load: async () =>
-        (await import("./approval-handler.runtime.js")).telegramApprovalNativeRuntime,
-    }),
+function telegramApprovalDestinationsMatch(
+  left: { to: string; threadId?: string | number | null },
+  right: { to: string; threadId?: string | number | null },
+): boolean {
+  const leftTarget = toTelegramOriginTarget(left.to, left.threadId);
+  const rightTarget = toTelegramOriginTarget(right.to, right.threadId);
+  return (
+    leftTarget !== null &&
+    rightTarget !== null &&
+    leftTarget.to === rightTarget.to &&
+    (leftTarget.threadId ?? null) === (rightTarget.threadId ?? null)
+  );
+}
+
+async function resolveTelegramNativeApprovalDestinations(
+  params: Parameters<typeof resolveTelegramOriginTarget>[0],
+): Promise<TelegramOriginTarget[]> {
+  const [originTarget, approverDmTargets] = await Promise.all([
+    resolveTelegramOriginTarget(params),
+    resolveTelegramApproverDmTargets(params),
+  ]);
+  const mode = resolveTelegramExecApprovalTarget(params);
+  const preferOrigin = mode === "channel" || mode === "both";
+  const preferApproverDm = mode === "dm" || mode === "both";
+  return [
+    ...(preferOrigin && originTarget ? [originTarget] : []),
+    ...(preferApproverDm || !originTarget ? approverDmTargets : []),
+  ];
+}
+
+async function shouldSuppressTelegramForwardingFallback(
+  input: Parameters<
+    NonNullable<
+      NonNullable<ChannelApprovalCapability["delivery"]>["shouldSuppressForwardingFallbackAsync"]
+    >
+  >[0],
+): Promise<boolean> {
+  const channel = normalizeMessageChannel(input.target.channel) ?? input.target.channel;
+  if (channel !== "telegram") {
+    return false;
+  }
+  const turnSourceChannel = normalizeMessageChannel(input.request.request.turnSourceChannel);
+  const accountId =
+    normalizeOptionalString(input.target.accountId) ??
+    (turnSourceChannel === "telegram"
+      ? normalizeOptionalString(input.request.request.turnSourceAccountId)
+      : undefined) ??
+    resolveDefaultTelegramAccountId(input.cfg);
+  const destinations = await resolveTelegramNativeApprovalDestinations({
+    cfg: input.cfg,
+    accountId,
+    approvalKind: input.approvalKind,
+    request: input.request,
+  });
+  return destinations.some((destination) =>
+    telegramApprovalDestinationsMatch(input.target, destination),
+  );
+}
+
+const telegramApprovalCapabilityBase = createApproverRestrictedNativeApprovalCapabilityAsync({
+  channel: "telegram",
+  channelLabel: "Telegram",
+  describeExecApprovalSetup: (params) => describeTelegramApprovalSetup(params, "exec"),
+  describePluginApprovalSetup: (params) => describeTelegramApprovalSetup(params, "plugin"),
+  listAccountIds: listTelegramAccountIds,
+  hasApprovers: ({ cfg, accountId }) =>
+    getTelegramExecApprovalApprovers({ cfg, accountId }).length > 0,
+  isExecAuthorizedSender: isTelegramExecApprovalAuthorizedSender,
+  isPluginAuthorizedSender: isTelegramExecApprovalApprover,
+  isNativeDeliveryEnabled: async (params) => isTelegramExecApprovalClientEnabled(params),
+  resolveNativeDeliveryMode: resolveTelegramExecApprovalTarget,
+  resolveOriginTarget: resolveTelegramOriginTarget,
+  resolveApproverDmTargets: resolveTelegramApproverDmTargets,
+  notifyOriginWhenDmOnly: true,
+  nativeRuntimeAsync: createLazyChannelApprovalNativeRuntimeAdapterAsync({
+    capabilityBoundary: true,
+    eventKinds: ["exec", "plugin", "system-agent"],
+    isConfigured: isTelegramExecApprovalClientEnabled,
+    shouldHandle: shouldHandleTelegramExecApprovalRequest,
+    load: async () => (await import("./approval-handler.runtime.js")).telegramApprovalNativeRuntime,
   }),
+});
+
+export const telegramApprovalCapability: ChannelApprovalCapability = {
+  ...telegramApprovalCapabilityBase,
+  delivery: {
+    ...telegramApprovalCapabilityBase.delivery,
+    shouldSuppressForwardingFallbackAsync: shouldSuppressTelegramForwardingFallback,
+  },
   resolveApproveCommandBehavior: (params) => {
     if (
       params.approvalKind !== "exec" ||

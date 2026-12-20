@@ -8,6 +8,7 @@ import { useSessionStoreTempDirs } from "openclaw/plugin-sdk/sqlite-runtime-test
 import { afterAll, describe, expect, it } from "vitest";
 import { listTelegramAccountIds } from "./accounts.js";
 import { telegramApprovalCapability } from "./approval-native.js";
+import { shouldHandleTelegramExecApprovalRequest } from "./exec-approvals.js";
 
 const execApprovals = { enabled: true, approvers: ["700000001"], target: "dm" as const };
 const cfg: OpenClawConfig = { channels: { telegram: { botToken: "tok", execApprovals } } };
@@ -315,5 +316,114 @@ describe("telegram native approval adapter", () => {
     expect(listTelegramAccountIds(multiAccountCfg)).toEqual(["active", "retired"]);
     expect(await authorize("700000001")).toEqual([true, true]);
     expect(await authorize("999")).toEqual([false, false]);
+  });
+
+  const duplicatePromptCfg: OpenClawConfig = {
+    channels: {
+      telegram: {
+        botToken: "tok",
+        execApprovals: { enabled: true, approvers: ["123456789"], target: "channel" },
+      },
+    },
+    approvals: {
+      plugin: {
+        enabled: true,
+        mode: "both",
+        targets: [{ channel: "telegram", to: "123456789", accountId: "default" }],
+      },
+    },
+  };
+  const pluginApprovalRequest = (
+    id: string,
+    turnSourceChannel?: string | null,
+    sessionKey?: string,
+  ) => ({
+    ...requestTimes,
+    id,
+    request: {
+      title: "Plugin approval",
+      description: "Allow the selected tool",
+      ...(turnSourceChannel !== undefined ? { turnSourceChannel } : {}),
+      ...(sessionKey ? { sessionKey } : {}),
+    },
+  });
+  const suppressForwardedPluginPrompt = (
+    request: ReturnType<typeof pluginApprovalRequest>,
+    target: { channel?: string; to?: string; accountId?: string } = {},
+    targetCfg: OpenClawConfig = duplicatePromptCfg,
+  ) =>
+    telegramApprovalCapability.delivery?.shouldSuppressForwardingFallbackAsync?.({
+      cfg: targetCfg,
+      approvalKind: "plugin",
+      target: {
+        channel: target.channel ?? "telegram",
+        to: target.to ?? "123456789",
+        accountId: target.accountId ?? "default",
+        source: "target",
+      },
+      request,
+    });
+
+  it.each([undefined, null, "webchat", "telegram"] as const)(
+    "suppresses a forwarded plugin prompt when native Telegram already delivers it for turn source %s",
+    async (turnSourceChannel) => {
+      const request = pluginApprovalRequest(
+        `plugin:duplicate-${turnSourceChannel ?? "missing"}`,
+        turnSourceChannel,
+      );
+      const handled = await shouldHandleTelegramExecApprovalRequest({
+        cfg: duplicatePromptCfg,
+        accountId: "default",
+        approvalKind: "plugin",
+        request,
+      });
+      const nativeTargets =
+        await telegramApprovalCapability.nativeAsync?.resolveApproverDmTargets?.({
+          cfg: duplicatePromptCfg,
+          accountId: "default",
+          approvalKind: "plugin",
+          request,
+        });
+
+      expect(handled).toBe(true);
+      expect(nativeTargets).toEqual([{ to: "123456789" }]);
+      await expect(suppressForwardedPluginPrompt(request)).resolves.toBe(true);
+    },
+  );
+
+  it("keeps forwarding a plugin prompt when Telegram native delivery targets a different chat", async () => {
+    const request = pluginApprovalRequest("plugin:other-chat", "webchat");
+    await expect(suppressForwardedPluginPrompt(request, { to: "999999999" })).resolves.toBe(false);
+  });
+
+  it("keeps forwarding a plugin prompt when the Telegram session filter excludes native delivery", async () => {
+    const filteredCfg: OpenClawConfig = {
+      ...duplicatePromptCfg,
+      channels: {
+        telegram: {
+          botToken: "tok",
+          execApprovals: {
+            enabled: true,
+            approvers: ["123456789"],
+            target: "channel",
+            sessionFilter: ["telegram"],
+          },
+        },
+      },
+    };
+    const request = pluginApprovalRequest(
+      "plugin:filtered-session",
+      "webchat",
+      "agent:main:webchat:direct:1",
+    );
+    await expect(
+      shouldHandleTelegramExecApprovalRequest({
+        cfg: filteredCfg,
+        accountId: "default",
+        approvalKind: "plugin",
+        request,
+      }),
+    ).resolves.toBe(false);
+    await expect(suppressForwardedPluginPrompt(request, {}, filteredCfg)).resolves.toBe(false);
   });
 });
