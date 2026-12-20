@@ -834,6 +834,45 @@ describe("draft stream initial message debounce", () => {
     await vi.runOnlyPendingTimersAsync();
     expect(api.deleteMessage).toHaveBeenCalledOnce();
   });
+
+  it("materializes a short first preview after the bounded delay", async () => {
+    const api = createMockDraftApi(async () => ({ message_id: 42 }));
+    const stream = createDraftStream(api, { minInitialChars: 30 });
+
+    stream.update("Hi");
+    await stream.flush();
+    expect(api.sendMessage).not.toHaveBeenCalled();
+
+    await vi.advanceTimersByTimeAsync(5_000);
+    expectPreviewSend(api, "Hi");
+    await stream.discard();
+  });
+
+  it("cancels a delayed first preview when clear() removes the draft", async () => {
+    const api = createMockDraftApi(async () => ({ message_id: 42 }));
+    const stream = createDraftStream(api, { minInitialChars: 30 });
+
+    stream.update("Hi");
+    await stream.flush();
+    expect(api.sendMessage).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(1);
+
+    await stream.clear();
+    expect(vi.getTimerCount()).toBe(0);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(api.sendMessage).not.toHaveBeenCalled();
+    expect(api.editMessageText).not.toHaveBeenCalled();
+  });
+
+  it("sends a longer first preview without waiting for the short-preview delay", async () => {
+    const api = createMockDraftApi(async () => ({ message_id: 42 }));
+    const stream = createDraftStream(api, { minInitialChars: 30 });
+
+    stream.update("A longer preview which is over thirty characters.");
+    await stream.flush();
+    expectPreviewSend(api, "A longer preview which is over thirty characters.");
+    await stream.discard();
+  });
 });
 
 describe("Telegram draft link previews", () => {

@@ -46,6 +46,7 @@ import {
 const DEFAULT_THROTTLE_MS = 1000;
 const MAX_CONSECUTIVE_PREVIEW_FAILURES = 3;
 const MIN_PREVIEW_DWELL_MS = 4_000;
+const DRAFT_MIN_INITIAL_DELAY_MS = 5_000;
 
 export type TelegramDraftStream = ReturnType<typeof createTelegramDraftStream>;
 
@@ -145,12 +146,38 @@ export function createTelegramDraftStream(params: {
   let finalPagePlan: { pages: TelegramTextDeliveryPage[]; nextPageIndex: number } | undefined;
   let supersededPreviews: Array<{ messageId: number; visibleSinceMs?: number }> = [];
   let previewRetryTimer: ReturnType<typeof setTimeout> | undefined;
+  let firstShortPreviewSeenMs: number | undefined;
+  let initialPreviewTimer: ReturnType<typeof setTimeout> | undefined;
   let previewTarget = {};
   const previewTurn = new TelegramPreviewTurn();
+  const clearInitialPreviewTimer = () => {
+    clearTimeout(initialPreviewTimer);
+    initialPreviewTimer = undefined;
+  };
   const endPreviewWork = () => {
     clearTimeout(previewRetryTimer);
     previewRetryTimer = undefined;
+    clearInitialPreviewTimer();
+    firstShortPreviewSeenMs = undefined;
     previewTurn.release();
+  };
+  const scheduleInitialPreviewFlush = (delayMs: number) => {
+    if (initialPreviewTimer) {
+      return;
+    }
+    initialPreviewTimer = setTimeout(
+      () => {
+        initialPreviewTimer = undefined;
+        if (streamState.stopped || streamState.final) {
+          return;
+        }
+        void loop.flush().catch((err: unknown) => {
+          params.warn?.(`telegram stream preview delayed send failed: ${formatErrorMessage(err)}`);
+        });
+      },
+      Math.max(0, delayMs),
+    );
+    initialPreviewTimer.unref?.();
   };
   const retrySkippedPreview = (err: unknown) => {
     if (previewRetryTimer) {
@@ -323,7 +350,17 @@ export function createTelegramDraftStream(params: {
       !preview.complete &&
       page.plainText.length < minInitialChars
     ) {
-      return false;
+      const now = Date.now();
+      firstShortPreviewSeenMs ??= now;
+      const remainingDelayMs = DRAFT_MIN_INITIAL_DELAY_MS - (now - firstShortPreviewSeenMs);
+      if (remainingDelayMs > 0) {
+        scheduleInitialPreviewFlush(remainingDelayMs);
+        return false;
+      }
+      clearInitialPreviewTimer();
+    } else {
+      firstShortPreviewSeenMs = undefined;
+      clearInitialPreviewTimer();
     }
 
     const previousSentPreviewKey = lastSentPreviewKey;
